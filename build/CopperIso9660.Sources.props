@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)../src/CopperIso9660.Core/*.cs" Link="CopperFS/Iso9660/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

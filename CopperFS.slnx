@@ -13,6 +13,7 @@
     <Project Path="src/CopperCPX.Core/CopperCPX.Core.csproj" />
     <Project Path="src/CopperSFS.Core/CopperSFS.Core.csproj" />
     <Project Path="src/CopperFFS.Core/CopperFFS.Core.csproj" />
+    <Project Path="src/CopperIso9660.Core/CopperIso9660.Core.csproj" />
     <Project Path="src/CopperFS.Amiga/CopperFS.Amiga.csproj" />
   </Folder>
   <Folder Name="/tests/">
@@ -20,6 +21,7 @@
     <Project Path="tests/CopperCPX.InstructionTests/CopperCPX.InstructionTests.csproj" />
     <Project Path="tests/CopperSFS.Core.Tests/CopperSFS.Core.Tests.csproj" />
     <Project Path="tests/CopperFFS.Core.Tests/CopperFFS.Core.Tests.csproj" />
+    <Project Path="tests/CopperIso9660.Core.Tests/CopperIso9660.Core.Tests.csproj" />
     <Project Path="tests/CopperFS.Amiga.Tests/CopperFS.Amiga.Tests.csproj" />
     <Project Path="tests/CopperFS.StorageBench.Tests/CopperFS.StorageBench.Tests.csproj" />
   </Folder>
