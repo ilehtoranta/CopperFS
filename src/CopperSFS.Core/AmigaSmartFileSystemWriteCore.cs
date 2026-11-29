@@ -1787,7 +1787,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         while (at + 25 + nameLength < w.BlockBytes && p.ReadUInt8(source, at + 25 + (int)nameLength) != 0)
             nameLength++;
         // Recycling will hash the preserved name once in RenameOperation.
-        var hash = (bits & 128) != 0 || !w.Recycling || parent == RecycledNode
+        var hash = permanent || (bits & 128) != 0 || !w.Recycling || parent == RecycledNode
             ? Hash(ref p, ref w, APTR.FromPointer(source.Raw + (uint)at + 25), nameLength) : (ushort)0;
         if ((bits & 128) != 0)
         {

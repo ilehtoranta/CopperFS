@@ -80,6 +80,23 @@ public sealed partial class AmigaSmartFileSystemTests
     }
 
     [Fact]
+    public void PermanentDeleteUnlinksTheNamedFileFromTheRootHashOnARecyclingVolume()
+    {
+        var image = new byte[4096 * Bytes];
+        var disk = new Disk(image);
+        var work = BatchWork(ref disk);
+        Assert.True(AmigaSmartFileSystemFormatCore.Format(ref disk, Root, disk.Name("V"), 1, 86400, work.Meta, out _));
+        var request = new AmigaSmartFileSystemWriteCore.Request { Directory = 1, Name = disk.Name("Gone"), Length = 4 };
+        Assert.True(AmigaSmartFileSystemWriteCore.Create(ref disk, ref work, ref request, false));
+        Assert.True(AmigaSmartFileSystemWriteCore.RemovePermanent(ref disk, ref work, request.Node), work.Error.ToString());
+        var remounted = new Disk(image);
+        Assert.Equal(0u, AmigaSmartFileSystemCore.Resolve(ref remounted, 1, remounted.Name("Gone"), 4, work.Meta, out var error));
+        Assert.Equal(DOS.Error.ObjectNotFound, error);
+        Assert.Equal(0u, AmigaSmartFileSystemCore.Resolve(ref remounted, 2, remounted.Name("Gone"), 4, work.Meta, out error));
+        Assert.Equal(DOS.Error.ObjectNotFound, error);
+    }
+
+    [Fact]
     public void RecoveryRefreshesCachedRecyclingPolicy()
     {
         var image = RecycledImage(); var disk = new Disk(image);
