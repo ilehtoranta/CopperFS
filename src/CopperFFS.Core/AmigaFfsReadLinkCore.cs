@@ -24,7 +24,7 @@ public static class AmigaFfsReadLinkCore
         // copying the partition geometry in each helper.
         var geometry = AmigaFfsGeometry.Read(ref p);
         error = DOS.Error.None;
-        var lnfs = AmigaDiskFileSystemCore.LongNames(dosType);
+        var lnfs = AmigaDiskFileSystemCore.LongNamesEnabled && AmigaDiskFileSystemCore.LongNames(dosType);
         var nameAt = geometry.Tail + AmigaDiskFileSystemCore.NameOffset(lnfs);
         uint length = 0, offset = 0;
         while (true)

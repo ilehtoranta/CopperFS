@@ -1,7 +1,11 @@
 <Project>
   <!-- Scratch-only consumers can omit the machinery for an index they never allocate. -->
-  <PropertyGroup Condition="'$(CopperFsFfsMountIndex)' == 'false'">
+  <PropertyGroup Condition="'$(CopperFsFfsMountIndex)' == 'false' or '$(CopperFsDdFloppyOnly)' == 'true'">
     <DefineConstants>$(DefineConstants);COPPERFS_NO_FFS_MOUNT_INDEX</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(CopperFsDdFloppyOnly)' == 'true'">
+    <DefineConstants>$(DefineConstants);COPPERFS_DD_FLOPPY_ONLY</DefineConstants>
+    <DefineConstants Condition="'$(CopperFsReadOnlyFloppy)' == 'true'">$(DefineConstants);COPPERFS_READ_ONLY_FLOPPY</DefineConstants>
   </PropertyGroup>
   <!-- Keep existing native type/assembly identities while maintaining one source copy. -->
   <ItemGroup>

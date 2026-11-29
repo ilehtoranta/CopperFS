@@ -146,6 +146,13 @@ public static partial class NativeAmigaFileSystem
     internal const int SmartRecoveryPendingOffset = 56;
     internal const int SmartCreationDateOffset = 60;
     internal const int GeometryOffset = 1600, BuffersOffset = 1648, IoBufferOffset = 1652, CacheBlocksOffset = 1656, CacheBytesOffset = 1660;
+    internal static bool UsesFixedMedia(APTR state) =>
+#if COPPERFS_DD_FLOPPY_ONLY
+        false;
+#else
+        APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+#endif
+
     private const int FixedHardDiskOffset = GeometryOffset + 40;
     // Opt-in DosEnvec.de_Control values, scoped to the exact device name.
     // The following word was spare; cache policy adds no state allocation.
@@ -236,14 +243,19 @@ public static partial class NativeAmigaFileSystem
     internal const int SmartReadCursorOffset = 56;
     // Packet and post-acceptance paths use these constants. Smart handlers
     // retain their own startup and recovery behavior.
-#if COPPERSTART_SFS_STANDALONE && COPPERSTART_FFS_ONLY
+#if COPPERFS_DD_FLOPPY_ONLY || COPPERSTART_SFS_STANDALONE && COPPERSTART_FFS_ONLY
     private const bool SpecializeFormat = true, FormatIsSmart = false;
 #elif COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
     private const bool SpecializeFormat = true, FormatIsSmart = true;
 #else
     private const bool SpecializeFormat = false, FormatIsSmart = false;
 #endif
-    private static bool Smart(APTR state) => APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset) is AmigaSmartFileSystemCore.DosType or NativeSfs2Bridge.DosType;
+    private static bool Smart(APTR state) =>
+#if COPPERFS_DD_FLOPPY_ONLY
+        false;
+#else
+        APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset) is AmigaSmartFileSystemCore.DosType or NativeSfs2Bridge.DosType;
+#endif
     private static uint RootKey(APTR state) => (SpecializeFormat ? FormatIsSmart : Smart(state)) ? AmigaSmartFileSystemCore.RootNode : DiskRootBlock(state);
     // Keep the by-value disk geometry out of the shared DOS open packet's stack frame.
     internal static uint DiskRootBlock(APTR state)
@@ -386,7 +398,9 @@ public static partial class NativeAmigaFileSystem
         APTR.WriteUInt32(s, NativeFileSystemStateCodec.RequestOffset, request.Raw);
         if (request.IsNull || global::Amiga.Exec.OpenDevice(CString.FromPointer(deviceName.Raw), unit, request, flags) != 0)
         { Destroy(s); return APTR.Null; }
+#if !COPPERFS_DD_FLOPPY_ONLY
         ConfigurePayloadCache(s, deviceName, environment);
+#endif
         var p = new NativeFileSystemPlatform(s);
         var probe = APTR.FromPointer(state + MetadataOffset);
         APTR.WriteUInt16(probe, 28, 0xFFFF); // A driver omitting type/flags cannot confirm fixed media.
@@ -396,11 +410,13 @@ public static partial class NativeAmigaFileSystem
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, 0);
         global::Amiga.Exec.DoIO(request);
         var haveDevice = APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) >= 32;
+#if !COPPERFS_DD_FLOPPY_ONLY
         // Direct access alone also describes floppies. Trackdisk reports
         // removable media, so fixed-media geometry excludes it without names.
         if (haveDevice && APTR.ReadUInt8(probe, 28) == 0 &&
             (APTR.ReadUInt8(probe, 29) & 1) == 0 && AmigaVolumeGeometry.FromDevice(ref p, probe, out _))
             APTR.WriteUInt32(s, FixedHardDiskOffset, 1);
+#endif
         AmigaVolumeGeometry geometry;
         if (environment.IsNotNull)
         {
@@ -439,6 +455,10 @@ public static partial class NativeAmigaFileSystem
         if (!AmigaFileSystemDeviceCore.AdmitPartition(ref p, geometry, APTR.FromPointer(cache)))
         { Destroy(s); return APTR.Null; }
         var type = 0u;
+#if COPPERFS_DD_FLOPPY_ONLY
+        if (!AmigaDiskFileSystemCore.Mount(ref p, Metadata(s), out type))
+        { Destroy(s); return APTR.Null; }
+#else
         // Every read path below passes the mounted dosType, so DOS\6/7
         // long-name volumes can mount; WriteProtected() keeps them read-only.
         if (!AmigaDiskFileSystemCore.Mount(ref p, Metadata(s), out type, longNames: true))
@@ -482,6 +502,7 @@ public static partial class NativeAmigaFileSystem
 #endif
         }
         else
+#endif
         {
             // Retain headers and extension blocks separately from track data.
             // Sixteen blocks cover the full disk Shell's extension chain;
@@ -513,7 +534,7 @@ public static partial class NativeAmigaFileSystem
             // Early IDE scsi.device versions do not implement TD_GETGEOMETRY.
             // Confirm fixed direct-access media through SCSI INQUIRY instead
             // of inferring it from the driver name or partition geometry.
-            if (APTR.ReadUInt32(s, FixedHardDiskOffset) == 0 && DeviceNamed(deviceName, "scsi.device") &&
+            if (!UsesFixedMedia(s) && DeviceNamed(deviceName, "scsi.device") &&
                 ProbeFixedScsi(s, Metadata(s))) APTR.WriteUInt32(s, FixedHardDiskOffset, 1);
             // Honor a bounded part of the mount's requested metadata budget.
             // Extra pages are optional; low-memory mounts keep the first 16.
@@ -586,7 +607,7 @@ public static partial class NativeAmigaFileSystem
 #if COPPERSTART_SFS_STANDALONE && COPPERSTART_NATIVE_SFS2
         // The initial probe already read sector zero into private scratch.
         // Its signature is an I/O hint. Root still checks both root copies.
-        earlyCache = probedType == NativeSfs2Bridge.DosType && APTR.ReadUInt32(s, FixedHardDiskOffset) != 0;
+        earlyCache = probedType == NativeSfs2Bridge.DosType && UsesFixedMedia(s);
         if (earlyCache)
         {
             if (previousCacheCount < 32) MoreCache(s, 32 - (int)previousCacheCount, out _);
@@ -685,7 +706,9 @@ public static partial class NativeAmigaFileSystem
         if (state.IsNull) return;
         var recordPlatform = new NativeRecordLockPlatform();
         NativeRecordLockCore.Destroy(ref recordPlatform, state);
+#if !COPPERFS_DD_FLOPPY_ONLY
         ReleaseSmart(state);
+#endif
 #if COPPERFS_FFS_HANDLER
         var workspace = APTR.ReadUInt32(state, FfsIndexOffset);
         if (workspace != 0) global::Amiga.Exec.FreeMem(workspace, FfsIndexBytes);
@@ -995,7 +1018,7 @@ public static partial class NativeAmigaFileSystem
 #if COPPERFS_FFS_HANDLER && COPPERFS_NATIVE_FFS_READAHEAD
         // Both builds use the same clock for adaptive reads. The request
         // stays idle until a discard-capable build actually observes a free.
-        if (APTR.ReadUInt32(state, FixedHardDiskOffset) != 0 && APTR.ReadUInt32(state, PayloadCacheBypassOffset) == 0 &&
+        if (UsesFixedMedia(state) && APTR.ReadUInt32(state, PayloadCacheBypassOffset) == 0 &&
             (global::Amiga.Exec.TypeOfMem(APTR.FromPointer(APTR.ReadUInt32(state, CacheOffset))) &
                 (uint)global::Amiga.Exec.MemoryFlags.Fast) != 0)
         {
@@ -1649,7 +1672,7 @@ public static partial class NativeAmigaFileSystem
 #if COPPERFS_NATIVE_FFS_READAHEAD
         // FFS owns a timer request for allocation-free stream cost sampling.
         // It is never armed; normal unmount cleanup closes it with the device.
-        if (!(SpecializeFormat ? FormatIsSmart : Smart(state)) && (APTR.ReadUInt32(state, FixedHardDiskOffset) == 0 ||
+        if (!(SpecializeFormat ? FormatIsSmart : Smart(state)) && (!UsesFixedMedia(state) ||
             APTR.ReadUInt32(state, PayloadCacheBypassOffset) != 0)) return;
         // Chip-only mounts keep the payload window: probing direct transfers
         // pays controller setup without the Fast-RAM copy saving. Use Exec's
@@ -1790,7 +1813,7 @@ public static partial class NativeAmigaFileSystem
             r.Length -= missing.Start;
             var group = false;
 #if COPPERFS_FFS_HANDLER
-            group = APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+            group = UsesFixedMedia(state);
 #endif
             if (!AmigaFfsWriteCore.CreateMissingEntry(ref p, ref w, ref r, missing.HashSlot, false, group)) { error = w.Error; return 0; }
         }
@@ -1803,7 +1826,7 @@ public static partial class NativeAmigaFileSystem
             if (action == DosPacketAction.FindOutput)
             {
 #if COPPERFS_FFS_HANDLER && !COPPERSTART_PACKED_EXTENSION
-                w.GroupFileWrites = APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+                w.GroupFileWrites = UsesFixedMedia(state);
 #endif
                 if (!AmigaFfsWriteCore.Remove(ref p, ref w, r.Header, true)) { error = w.Error; return 0; }
             }
@@ -1931,7 +1954,7 @@ public static partial class NativeAmigaFileSystem
     {
         var p = new NativeFileSystemPlatform(state); InitializeWriteWork(state, out var w); var r = new AmigaFfsWriteCore.Request();
 #if COPPERFS_FFS_HANDLER && !COPPERSTART_PACKED_EXTENSION
-        w.GroupMetadata = APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+        w.GroupMetadata = UsesFixedMedia(state);
 #endif
         error = DOS.Error.None;
         if (!PacketName(state, APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument1Offset), APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset), ref r)) { error = DOS.Error.InvalidLock; return 0; }
@@ -2233,7 +2256,7 @@ public static partial class NativeAmigaFileSystem
         var key = APTR.ReadUInt32(file, 4);
         var p = new NativeFileSystemPlatform(state); InitializeWriteWork(state, out var w);
 #if COPPERFS_FFS_HANDLER && !COPPERSTART_PACKED_EXTENSION
-        w.GroupMetadata = APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+        w.GroupMetadata = UsesFixedMedia(state);
 #endif
         var resized = AmigaFfsWriteCore.SetSize(ref p, ref w, key, (uint)target);
 #if COPPERFS_FFS_HANDLER && !COPPERSTART_PACKED_EXTENSION
@@ -2315,7 +2338,7 @@ public static partial class NativeAmigaFileSystem
     {
         var p = new NativeFileSystemPlatform(state); InitializeWriteWork(state, out var w); var r = new AmigaFfsWriteCore.Request();
 #if COPPERFS_FFS_HANDLER && !COPPERSTART_PACKED_EXTENSION
-        w.GroupMetadata = APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+        w.GroupMetadata = UsesFixedMedia(state);
 #endif
         error = DOS.Error.None;
         if (!PacketName(state, APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset), APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset), ref r))
@@ -2368,7 +2391,7 @@ public static partial class NativeAmigaFileSystem
     private static void StampClosedFile(APTR state, uint key)
     {
         var p = new NativeFileSystemPlatform(state); InitializeWriteWork(state, out var w);
-        w.GroupMetadata = APTR.ReadUInt32(state, FixedHardDiskOffset) != 0;
+        w.GroupMetadata = UsesFixedMedia(state);
         var r = new AmigaFfsWriteCore.Request { Header = key, Buffer = APTR.FromPointer(state.Raw + FfsNow) };
         AmigaFfsWriteCore.SetMetadata(ref p, ref w, ref r, DosPacketAction.SetDate);
         RecordMetadataGroup(state, ref w);
@@ -2523,7 +2546,7 @@ public static partial class NativeAmigaFileSystem
             if (bitmap.IsNotNull) work.Bitmap = bitmap;
         }
         var writeOk = AmigaFfsWriteCore.Write(ref p, ref work, ref write, out var written,
-            APTR.ReadUInt32(state, FixedHardDiskOffset) != 0);
+            UsesFixedMedia(state));
         var open = AmigaFfsWriteCore.HasFileWriteGroup(ref p, work.Index);
         var namespaceOpen = work.GroupMetadata && work.Index.IsNotNull &&
             p.ReadUInt32(work.Index, AmigaFfsMountIndex.Status) == AmigaFfsMountIndex.MetadataOpen;
@@ -3034,7 +3057,9 @@ public static partial class NativeAmigaFileSystem
         if (!AmigaFilePositionCore.Seek(old, length, (displacement & 0x80000000) == 0 ? 0u : uint.MaxValue,
             displacement, mode, out next))
         { error = DOS.Error.SeekError; return -1; }
+#if !COPPERFS_DD_FLOPPY_ONLY
         if (next != old && smart) ReleaseSmartReservation(state, APTR.ReadUInt32(file, 4));
+#endif
         APTR.WriteUInt32(file, 12, next);
 #if COPPERFS_NATIVE_FFS_READAHEAD
         if (!smart) NativeFfsSequentialRead.ResetForSeek(file);
@@ -3130,7 +3155,11 @@ public static partial class NativeAmigaFileSystem
                 var c = APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset);
                 var input = action == DosPacketAction.FindInput;
                 var dosType = APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset);
+#if COPPERFS_DD_FLOPPY_ONLY
+                const bool smart = false;
+#else
                 var smart = SpecializeFormat ? FormatIsSmart : dosType is AmigaSmartFileSystemCore.DosType or NativeSfs2Bridge.DosType;
+#endif
                 var baseToken = input ? b : a;
                 var baseLock = baseToken == 0 ? APTR.Null : Object(state, baseToken, false);
                 var directory = baseToken == 0 ? (smart ? AmigaSmartFileSystemCore.RootNode : DiskRootBlock(state))
@@ -3154,6 +3183,7 @@ public static partial class NativeAmigaFileSystem
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
                 uint firstExtent = 0;
 #endif
+#if !COPPERFS_DD_FLOPPY_ONLY
                 if (smart)
                 {
                     bool foundDirectory;
@@ -3175,6 +3205,7 @@ public static partial class NativeAmigaFileSystem
                     { error = DOS.Error.ObjectWrongType; break; }
                 }
                 else
+#endif
                 {
                     var metadata = Metadata(state);
                     found = AmigaDiskFileSystemCore.ResolveView(ref p, directory, APTR.FromPointer(name.Raw + 1), length,
@@ -3444,6 +3475,14 @@ public static partial class NativeAmigaFileSystem
                     unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset)),
                     APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset), metadata, data, out error);
                 break;
+#if COPPERFS_READ_ONLY_FLOPPY
+            case DosPacketAction.MakeLink:
+            case DosPacketAction.RenameDisk:
+            case DosPacketAction.SetOwner:
+            case DosPacketAction.WriteProtect:
+                error = DOS.Error.DiskWriteProtected;
+                break;
+#else
             case DosPacketAction.MakeLink:
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
                 result = MakeLinkPacket(state, packet, out error);
@@ -3456,13 +3495,16 @@ public static partial class NativeAmigaFileSystem
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
                 result = FinishOpenGroup(state, out error) ? SetMetadata(state, packet, action, out error) : 0;
                 break;
+#endif
             case DosPacketAction.ChangeMode:
                 result = ChangeModePacket(state, packet, out error);
                 break;
+#if !COPPERFS_READ_ONLY_FLOPPY
             case DosPacketAction.WriteProtect:
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
                 result = WriteProtectPacket(state, packet, out error);
                 break;
+#endif
 #if COPPERFS_FFS_HANDLER && COPPERSTART_SFS_STANDALONE
             case DosPacketAction.ExamineAll:
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
@@ -3728,6 +3770,24 @@ public static partial class NativeAmigaFileSystem
                 p.WriteUInt32(info, 28, APTR.ReadUInt32(state, NativeFileSystemStateCodec.VolumeOffset) >> 2);
                 result = -1;
                 break;
+#if COPPERFS_READ_ONLY_FLOPPY
+            case DosPacketAction.FindOutput:
+            case DosPacketAction.FindUpdate:
+            case DosPacketAction.DeleteObject:
+            case DosPacketAction.RenameObject:
+            case DosPacketAction.CreateDirectory:
+            case DosPacketAction.SetProtection:
+            case DosPacketAction.SetComment:
+            case DosPacketAction.SetDate:
+            case DosPacketAction.Format:
+                error = DOS.Error.DiskWriteProtected;
+                break;
+            case DosPacketAction.Write:
+            case DosPacketAction.SetFileSize:
+                result = -1;
+                error = DOS.Error.DiskWriteProtected;
+                break;
+#else
             case DosPacketAction.FindOutput:
             case DosPacketAction.FindUpdate:
 #if COPPERSTART_SMART_ONLY
@@ -3759,7 +3819,7 @@ public static partial class NativeAmigaFileSystem
                 InitializeWriteWork(state, out var work);
                 var write = new AmigaFfsWriteCore.Request { Header = APTR.ReadUInt32(file, 4), Position = APTR.ReadUInt32(file, 12), Buffer = APTR.FromPointer(b), Length = c };
                 var writeOk = AmigaFfsWriteCore.Write(ref p, ref work, ref write, out var written,
-                    APTR.ReadUInt32(state, FixedHardDiskOffset) != 0);
+                    UsesFixedMedia(state));
                 if (!writeOk) { error = work.Error; break; }
                 APTR.WriteUInt32(file, 12, write.Position + written);
                 if (write.Position + written > APTR.ReadUInt32(file, 8)) APTR.WriteUInt32(file, 8, write.Position + written);
@@ -3839,8 +3899,9 @@ public static partial class NativeAmigaFileSystem
                 error = DOS.Error.ActionNotKnown;
 #endif
                 break;
+#endif
             default:
-#if !COPPERSTART_SMART_ONLY
+#if !COPPERSTART_SMART_ONLY && !COPPERFS_DD_FLOPPY_ONLY
                 if ((int)action == AmigaSmartFileSystemTrimPacket.Action && !(SpecializeFormat ? FormatIsSmart : Smart(state)))
                 {
                     if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset) != 0) error = DOS.Error.NoDisk;
@@ -4350,6 +4411,9 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
     }
     public bool WriteProtected()
     {
+#if COPPERFS_READ_ONLY_FLOPPY
+        return true;
+#else
         if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.RamBlocksOffset) != 0) return false;
 #if COPPERFS_FFS_HANDLER
         if (APTR.ReadUInt32(state, NativeAmigaFileSystem.FfsSoftProtect) != 0) return true;
@@ -4360,6 +4424,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         APTR.WriteUInt16(request, NativeExecFieldCodec.IoCommandOffset, 15);
         global::Amiga.Exec.DoIO(request);
         return APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) != 0 || APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) != 0;
+#endif
     }
 #if COPPERSTART_NATIVE_SFS_WRITES && !COPPERSTART_FFS_ONLY
     public bool Flush()
@@ -4430,7 +4495,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
 
     public uint ReadDataBlocks(uint block, uint count, APTR destination, bool readAhead)
     {
-#if !COPPERSTART_SFS_STANDALONE || !COPPERSTART_FFS_ONLY
+#if !COPPERFS_DD_FLOPPY_ONLY && (!COPPERSTART_SFS_STANDALONE || !COPPERSTART_FFS_ONLY)
         // The specialized standalone FFS entry never mounts a smart volume,
         // so it cannot create smart-filesystem overlays or transaction buffers.
         if (RedoOverlay.IsNotNull) return AmigaFileSystemBlockIo.Read(ref this, block, count, destination);
@@ -4529,7 +4594,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         // every guard on an already learned cached stream. Four means no clock.
         var adaptiveMode = length == 4096 && APTR.ReadUInt32(state, NativeAmigaFileSystem.AdaptiveReadTimerOffset) != 0
             ? APTR.ReadUInt32(file, 108) : 4u;
-        if (adaptiveMode < 2 && APTR.ReadUInt32(state, NativeFileSystemStateCodec.FixedHardDiskOffset) != 0) return false;
+        if (adaptiveMode < 2 && NativeAmigaFileSystem.UsesFixedMedia(state)) return false;
         var destination = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset));
         // The completion below reloads packet arguments and position after the
         // copy. Aliases retain the original decoder and cursor writeback path.
@@ -4605,7 +4670,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         if (completed == 4096 && APTR.ReadUInt32(state, NativeAmigaFileSystem.AdaptiveReadTimerOffset) != 0)
         {
             if (APTR.ReadUInt32(completedFile, 108) != 3 &&
-                APTR.ReadUInt32(state, NativeFileSystemStateCodec.FixedHardDiskOffset) != 0)
+                NativeAmigaFileSystem.UsesFixedMedia(state))
                 NativeFfsSequentialRead.Record(completedFile, APTR.ReadUInt32(completedFile, 12));
         }
         else if (completed != 4096 && APTR.ReadUInt32(completedFile, 104) != 0) NativeFfsSequentialRead.Reset(completedFile);
@@ -4707,7 +4772,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         // Diagnostic bypass also primes four-KiB streams. Normal four-KiB
         // reads retain their existing adaptive payload/cache decision.
         if (outputBytes == 4096 && APTR.ReadUInt32(state, NativeFileSystemStateCodec.PayloadCacheBypassOffset) != 3) return;
-        if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.FixedHardDiskOffset) == 0 ||
+        if (!NativeAmigaFileSystem.UsesFixedMedia(state) ||
             APTR.ReadUInt32(state, NativeFileSystemStateCodec.BlockBytesOffset) != 512 ||
             APTR.ReadUInt32(state, NativeFileSystemStateCodec.ExtraCacheCountOffset) < 32 ||
             (APTR.ReadUInt32(state, NativeFileSystemStateCodec.RamBlocksOffset) |
@@ -5529,7 +5594,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
 
     public APTR RedoOverlay
     {
-#if COPPERSTART_SFS_STANDALONE && COPPERSTART_FFS_ONLY
+#if COPPERFS_DD_FLOPPY_ONLY || COPPERSTART_SFS_STANDALONE && COPPERSTART_FFS_ONLY
         // This handler never constructs an SFS transaction or redo arena.
         get => APTR.Null;
         set { }
@@ -5693,7 +5758,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
                     { view = root; return true; }
                 }
             }
-            if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.FixedHardDiskOffset) == 0) return false;
+            if (!NativeAmigaFileSystem.UsesFixedMedia(state)) return false;
             entry = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.ExtraCacheTailOffset));
             if (!TryFillMetadataSlot(block, entry, output, outputBytes, out var filled)) return false;
             if (filled.IsNull) return true;
@@ -6048,8 +6113,15 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
     // Logical overlays and queued writes have already been resolved. Return a
     // borrowed physical image when possible; a copying caller consumes it
     // immediately, before any block access can expire the cache window.
-    private APTR ReadPhysicalCached(uint block, uint id, APTR destination, bool retain = true)
+    private APTR ReadPhysicalCached(uint block, uint requestedId, APTR destination, bool retain = true)
     {
+#if COPPERFS_DD_FLOPPY_ONLY
+        // Classic floppy callers validate their own OFS/FFS metadata headers.
+        if (requestedId != 0) return APTR.Null;
+        const uint id = 0;
+#else
+        var id = requestedId;
+#endif
         var blockBytes = APTR.ReadUInt32(state, NativeFileSystemStateCodec.BlockBytesOffset);
         var ram = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.RamBlocksOffset));
         if (ram.IsNotNull)

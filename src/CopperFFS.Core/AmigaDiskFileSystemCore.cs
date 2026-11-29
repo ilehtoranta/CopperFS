@@ -111,8 +111,12 @@ public static class AmigaDiskFileSystemCore
         if (!p.ReadBlock(0, buffer)) return false;
         dosType = p.ReadUInt32(buffer);
         // Directory-cache disks use the ordinary hash table for read access.
-        var lnfs = LongNames(dosType);
+        var lnfs = LongNamesEnabled && LongNames(dosType);
+#if COPPERFS_DD_FLOPPY_ONLY
+        if (dosType is not (0x444F5300 or 0x444F5301)) return false;
+#else
         if (dosType < 0x444F5300 || dosType > 0x444F5307 || (lnfs && !longNames)) return false;
+#endif
         // The LNFS root repeats the boot block's signature; classic roots keep 0 there.
         return Header(ref p, geometry.RootBlock, buffer) && p.ReadUInt8(buffer, geometry.Tail + 432) is > 0 and <= 30 &&
             (!lnfs || p.ReadUInt32(buffer, geometry.Tail + 496) == dosType);
@@ -126,6 +130,12 @@ public static class AmigaDiskFileSystemCore
     // does not fit beside the name lives in a TYPE_COMMENT (64) block. The root
     // block keeps the classic name and date positions. Names always use the
     // international hash. No CopperFFS write path accepts these variants.
+    internal const bool LongNamesEnabled =
+#if COPPERFS_DD_FLOPPY_ONLY
+        false;
+#else
+        true;
+#endif
     internal static bool LongNames(uint dosType) => dosType is 0x444F5306 or 0x444F5307;
     internal const int LongNameBytes = 112, LongCommentKey = 440, LongDate = 452, CommentBlockType = 64;
     // FIB and ExAll names are limited to 107 characters by fib_FileName[108].
@@ -197,7 +207,7 @@ public static class AmigaDiskFileSystemCore
         if (length > 255) { error = DOS.Error.InvalidComponentName; return 0; }
         var tableEntries = geometry.TableEntries;
         if (tableEntries == 0) { error = DOS.Error.DiskNotValidated; return 0; }
-        var lnfs = LongNames(dosType);
+        var lnfs = LongNamesEnabled && LongNames(dosType);
         var nameAt = geometry.Tail + NameOffset(lnfs);
         var offset = 0u;
         for (var i = 0u; i < length; i++)
@@ -759,7 +769,7 @@ public static class AmigaDiskFileSystemCore
         var blockBytes = geometry.BlockBytes;
         if (blockBytes == 0) return false;
         var root = key == geometry.RootBlock;
-        var lnfs = LongNames(dosType) && !root;
+        var lnfs = LongNamesEnabled && LongNames(dosType) && !root;
         p.Clear(fib, FileInfoBlock.SizeInBytes);
         // fib_DiskKey is the header key, as in Kickstart FFS.
         p.WriteUInt32(fib, 0, key);
@@ -856,7 +866,7 @@ public static class AmigaDiskFileSystemCore
         if (wanted >= geometry.BlockCount) return DOS.Error.NoMoreEntries;
         var next = cursor;
         // 0 selects the classic header layout (see the long-name Mount).
-        var lnfs = LongNames(dosType);
+        var lnfs = LongNamesEnabled && LongNames(dosType);
         if (wanted == 0 || wanted == directory) next = new DirectoryCursor { Directory = directory };
         else if (next.Directory != directory || next.Ordinal != wanted)
         {
@@ -866,7 +876,7 @@ public static class AmigaDiskFileSystemCore
                 if (!p.ReadBlock(0, metadata)) return DOS.Error.DiskNotValidated;
                 dosType = p.ReadUInt32(metadata);
                 // A legacy caller never mounted a long-name volume.
-                if (LongNames(dosType)) return DOS.Error.DiskNotValidated;
+                if (LongNamesEnabled && LongNames(dosType)) return DOS.Error.DiskNotValidated;
             }
             var nameLength = 0u;
             if (Header(ref p, in geometry, wanted, metadata, true) && p.ReadUInt32(metadata, geometry.Tail + 500) == directory)

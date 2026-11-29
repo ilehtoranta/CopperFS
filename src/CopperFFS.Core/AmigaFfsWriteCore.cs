@@ -9,6 +9,13 @@ namespace CopperStart.Dos;
 // write leaves it invalid so a host checkpoint cannot publish a partial image.
 public static partial class AmigaFfsWriteCore
 {
+    private const bool DirectoryCacheEnabled =
+#if COPPERFS_DD_FLOPPY_ONLY
+        false;
+#else
+        true;
+#endif
+
     private const bool MountIndexEnabled = AmigaFfsMountIndex.Enabled;
 
     public struct Work
@@ -333,7 +340,7 @@ public static partial class AmigaFfsWriteCore
         // as a summary, so later packets need not repeat this scan.
         var summary = MountIndexEnabled && w.Index.IsNotNull &&
             p.ReadUInt32(w.Index, AmigaFfsMountIndex.Status) == 0 ? AmigaFfsMountIndex.SummaryMap(w.Index) : APTR.Null;
-        var capacity = summary.IsNull ? 0 : AmigaFfsMountIndex.SummaryCapacity(ref p, w.Index);
+        var capacity = !MountIndexEnabled || summary.IsNull ? 0 : AmigaFfsMountIndex.SummaryCapacity(ref p, w.Index);
         if (summary.IsNotNull)
             p.Copy(APTR.FromPointer(w.Meta.Raw + (uint)geometry.Tail + 316), summary, AmigaFfsMountIndex.SummaryRootPointers * 4);
         var extension = p.ReadUInt32(w.Meta, geometry.Tail + 416);
@@ -432,7 +439,7 @@ public static partial class AmigaFfsWriteCore
     }
     private static bool Finish<T>(ref T p, ref Work w, in AmigaFfsGeometry geometry) where T : struct, IAmigaWritableFileSystemPlatform
     {
-        if (w.DosType >= 0x444F5304 && !SyncCaches(ref p, ref w)) return false;
+        if (DirectoryCacheEnabled && w.DosType >= 0x444F5304 && !SyncCaches(ref p, ref w)) return false;
         var keepOpen = MountIndexEnabled && w.WritingIndexedFile && w.GroupFileWrites && w.LayoutKnown && w.RootImage.IsNotNull && w.RestoreFile != 0;
         var keepMetadata = MountIndexEnabled && w.GroupMetadata && !keepOpen && w.LayoutKnown && w.RootImage.IsNotNull && w.DosType < 0x444F5304;
         if (MountIndexEnabled && (keepOpen || keepMetadata) && p.ReadUInt32(w.Index, AmigaFfsMountIndex.BitmapImage) != 0)
@@ -852,7 +859,7 @@ public static partial class AmigaFfsWriteCore
         if (!p.ReadBlock(0, w.Meta)) return Fail(ref w, DOS.Error.DiskNotValidated);
         w.DosType = p.ReadUInt32(w.Meta);
         // DOS\6/7 long-name volumes are read-only: report them as write-protected.
-        if (AmigaDiskFileSystemCore.LongNames(w.DosType)) return Fail(ref w, DOS.Error.DiskWriteProtected);
+        if (AmigaDiskFileSystemCore.LongNamesEnabled && AmigaDiskFileSystemCore.LongNames(w.DosType)) return Fail(ref w, DOS.Error.DiskWriteProtected);
         return w.DosType is >= 0x444F5300 and <= 0x444F5305 || Fail(ref w, DOS.Error.ActionNotKnown);
     }
     private static uint Hash<T>(ref T p, APTR name, uint length, uint dosType) where T : struct, IAmigaFileSystemPlatform
@@ -1022,7 +1029,7 @@ public static partial class AmigaFfsWriteCore
         if (!Prepare(ref p, ref w, in geometry, 1, keepDirectory: MountIndexEnabled && w.ReadsGroupedDirectories ? r.Directory : 0)) return false;
         // The header, a new directory's own cache block and any growth of the
         // parent's cache must all fit before Begin invalidates the root.
-        if (w.DosType >= 0x444F5304 && !CacheBudgetFits(ref p, ref w, r.Directory, (uint)(slot - 24) / 4,
+        if (DirectoryCacheEnabled && w.DosType >= 0x444F5304 && !CacheBudgetFits(ref p, ref w, r.Directory, (uint)(slot - 24) / 4,
             CacheRecordBytes(r.Length, 0), 0, 0, directory ? 2u : 1u)) return false;
         KeepFile(ref p, ref w);
         // The last closed file remains checked while its new sibling grows.
@@ -1382,7 +1389,7 @@ public static partial class AmigaFfsWriteCore
             p.ReadUInt32(w.Index, AmigaFfsMountIndex.PublishedParent) == w.CacheParent)
             retainedDirectory = APTR.FromPointer(p.ReadUInt32(w.Index, AmigaFfsMountIndex.ParentImage));
         if (!Begin(ref p, ref w, in geometry)) return false;
-        if (type > 0 && w.DosType >= 0x444F5304 && !ReleaseCache(ref p, ref w, key)) return false;
+        if (type > 0 && DirectoryCacheEnabled && w.DosType >= 0x444F5304 && !ReleaseCache(ref p, ref w, key)) return false;
         if (MountIndexEnabled && body != 0)
         {
             if (!FreeRun(ref p, ref w, body, bodyBlocks)) return false;
@@ -1565,7 +1572,7 @@ public static partial class AmigaFfsWriteCore
         // The destination cache gains the renamed record. A same-directory
         // rename also drops its old record; a move frees space in the source
         // only after the destination is checked, so count none of it.
-        if (w.DosType >= 0x444F5304)
+        if (DirectoryCacheEnabled && w.DosType >= 0x444F5304)
         {
             if (!Header(ref p, ref w, r.Header)) return false;
             var bytes = CacheRecordBytes(r.Length, p.ReadUInt8(w.Meta, geometry.Tail + 328));
@@ -1721,7 +1728,7 @@ public static partial class AmigaFfsWriteCore
         }
         if (!Prepare(ref p, ref w, in geometry, 0, attributeHeader: r.Header)) return false;
         // A longer comment can grow the parent's DOS4/5 cache chain.
-        if (action == DosPacketAction.SetComment && w.DosType >= 0x444F5304)
+        if (action == DosPacketAction.SetComment && DirectoryCacheEnabled && w.DosType >= 0x444F5304)
         {
             if (!Header(ref p, ref w, r.Header)) return false;
             var parent = p.ReadUInt32(w.Meta, geometry.Tail + 500);
