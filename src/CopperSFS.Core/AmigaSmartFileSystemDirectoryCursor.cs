@@ -78,6 +78,7 @@ public static partial class AmigaSmartFileSystemCore
         var offset = p.ReadUInt32(cursor.Entries, (int)(--cursor.Remaining * 4));
         var node = p.ReadUInt32(view, (int)offset + 4);
         if (!ExamineObject(ref p, node, fib, view, (int)offset, cursor.BlockBytes)) return DOS.Error.DiskNotValidated;
+        RecordResume(ref p, fib, cursor.Container, offset, p.ReadUInt32(view, 16));
         cursor.Wanted = node;
         return DOS.Error.None;
     }

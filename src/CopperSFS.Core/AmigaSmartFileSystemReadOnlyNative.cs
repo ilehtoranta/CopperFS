@@ -34,8 +34,14 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
     {
         if (!p.IsMapped(fib, FileInfoBlock.SizeInBytes)) return DOS.Error.InvalidLock;
         var cursor = p.ReadUInt32(fib);
-        var error = ExamineNextCore(ref p, directory, ref cursor, metadata, p.Sfs2Context.IsNotNull, out var entry);
-        return error != DOS.Error.None ? error : FillInfo(ref p, entry, fib) ? DOS.Error.None : DOS.Error.DiskNotValidated;
+        var container = p.ReadUInt32(fib, AmigaSmartFileSystemCore.ResumeContainerOffset);
+        var offset = p.ReadUInt32(fib, AmigaSmartFileSystemCore.ResumeOffsetOffset);
+        var next = p.ReadUInt32(fib, AmigaSmartFileSystemCore.ResumeNextOffset);
+        var error = ExamineNextCore(ref p, directory, ref cursor, ref container, ref offset, ref next, metadata, p.Sfs2Context.IsNotNull, out var entry);
+        if (error != DOS.Error.None) return error;
+        if (!FillInfo(ref p, entry, fib)) return DOS.Error.DiskNotValidated;
+        AmigaSmartFileSystemCore.RecordResume(ref p, fib, container, offset, next);
+        return DOS.Error.None;
     }
     private static bool FillInfo<T>(ref T p, ReadEntry entry, APTR fib) where T : struct, IAmigaFileSystemPlatform
     {

@@ -780,9 +780,18 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
     /// <summary>Initialize cursor to the directory node. Hidden entries are skipped. ReadEntry strings use metadata.</summary>
     public static DOS.Error ExamineNext<T>(ref T p, uint directory, ref uint cursor, APTR metadata, out ReadEntry entry)
         where T : struct, IAmigaFileSystemPlatform
-        => ExamineNextCore(ref p, directory, ref cursor, metadata, false, out entry);
+    {
+        uint container = 0, offset = 0, next = 0;
+        return ExamineNextCore(ref p, directory, ref cursor, ref container, ref offset, ref next, metadata, false, out entry);
+    }
 
-    private static DOS.Error ExamineNextCore<T>(ref T p, uint directory, ref uint cursor, APTR metadata, bool borrow, out ReadEntry entry)
+    // Entries are listed last-first within each container and containers in
+    // chain order, as SmartFilesystem 1.279 does. The resume point records
+    // where the previous entry was found, so a scan continues after that entry
+    // is deleted or moved; without one it lists from the start, where every
+    // remaining entry still follows the vanished one.
+    private static DOS.Error ExamineNextCore<T>(ref T p, uint directory, ref uint cursor, ref uint hintContainer,
+        ref uint hintOffset, ref uint hintNext, APTR metadata, bool borrow, out ReadEntry entry)
         where T : struct, IAmigaFileSystemPlatform
     {
         entry = default;
@@ -790,32 +799,47 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         if (!Object(ref p, v, directory, metadata, borrow, out var parentImage, out var at) ||
             !DescribeAt(ref p, v, directory, parentImage, at, out var parent)) return DOS.Error.InvalidLock;
         if (!parent.Directory) return DOS.Error.ObjectWrongType;
-        var block = p.ReadUInt32(parentImage, at + 16); uint previous = 0;
+        var first = p.ReadUInt32(parentImage, at + 16);
         var seen = cursor == directory;
-        for (var visited = 0u; block != 0 && visited < p.BlockCount; visited++)
+        if (seen) hintContainer = 0;
+        for (var pass = 0; pass < 2; pass++)
         {
-            var image = metadata;
-            if (borrow) image = HeaderView(ref p, block, Objects, metadata, v.Format);
-            else if (!Header(ref p, block, Objects, metadata, v.Format)) return DOS.Error.DiskNotValidated;
-            if (image.IsNull || p.ReadUInt32(image, 12) != directory || p.ReadUInt32(image, 20) != previous) return DOS.Error.DiskNotValidated;
-            for (var pos = 24; pos + 27 + v.Extra <= p.BlockBytes && p.ReadUInt8(image, pos + 25 + v.Extra) != 0;)
+            var block = first; uint previous = 0;
+            for (var visited = 0u; block != 0 && visited < p.BlockCount; visited++)
             {
-                if (!Strings(ref p, v, image, pos, out var following, out _, out _)) return DOS.Error.DiskNotValidated;
-                var node = p.ReadUInt32(image, pos + 4); var flags = p.ReadUInt8(image, pos + 24 + v.Extra);
-                if (seen && (flags & 1) == 0)
+                var image = metadata;
+                if (borrow) image = HeaderView(ref p, block, Objects, metadata, v.Format);
+                else if (!Header(ref p, block, Objects, metadata, v.Format)) return DOS.Error.DiskNotValidated;
+                if (image.IsNull || p.ReadUInt32(image, 12) != directory || p.ReadUInt32(image, 20) != previous) return DOS.Error.DiskNotValidated;
+                var following = p.ReadUInt32(image, 16);
+                if (!seen && hintContainer != 0 && block == hintNext) seen = true;
+                var resume = !seen && hintContainer != 0 && block == hintContainer;
+                uint candidate = 0; var candidateAt = 0; var foundWanted = false;
+                for (var pos = 24; pos + 27 + v.Extra <= p.BlockBytes && p.ReadUInt8(image, pos + 25 + v.Extra) != 0;)
                 {
-                    if (!Object(ref p, v, node, metadata, borrow, out var record, out var recordAt) ||
-                        !DescribeAt(ref p, v, node, record, recordAt, out entry) || entry.Parent != directory) return DOS.Error.DiskNotValidated;
-                    cursor = node; return DOS.Error.None;
+                    if (!Strings(ref p, v, image, pos, out var end, out _, out _)) return DOS.Error.DiskNotValidated;
+                    var node = p.ReadUInt32(image, pos + 4);
+                    if (node == cursor) { foundWanted = true; break; }
+                    if (resume && pos >= hintOffset) break;
+                    if ((p.ReadUInt8(image, pos + 24 + v.Extra) & 1) == 0) { candidate = node; candidateAt = pos; }
+                    pos = end;
                 }
-                if (node == cursor) seen = true;
-                pos = following;
+                if ((seen || foundWanted || resume) && candidate != 0)
+                {
+                    if (!Object(ref p, v, candidate, metadata, borrow, out var record, out var recordAt) ||
+                        !DescribeAt(ref p, v, candidate, record, recordAt, out entry) || entry.Parent != directory) return DOS.Error.DiskNotValidated;
+                    cursor = candidate; hintContainer = block; hintOffset = (uint)candidateAt; hintNext = following;
+                    return DOS.Error.None;
+                }
+                if (foundWanted || resume) seen = true;
+                previous = block; block = following;
             }
-            previous = block; block = p.ReadUInt32(image, 16);
+            if (block != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            seen = true; hintContainer = 0;
         }
-        return block == 0 && seen ? DOS.Error.NoMoreEntries : DOS.Error.DiskNotValidated;
+        return DOS.Error.DiskNotValidated;
     }
-
     public static bool CountUsed<T>(ref T p, APTR metadata, out uint used)
         where T : struct, IAmigaFileSystemPlatform
     {

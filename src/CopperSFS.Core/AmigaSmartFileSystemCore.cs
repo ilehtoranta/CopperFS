@@ -635,35 +635,65 @@ public static partial class AmigaSmartFileSystemCore
         if ((p.ReadUInt8(view, at + 24) & 128) == 0) return DOS.Error.ObjectWrongType;
         var blockCount = p.BlockCount; var blockBytes = p.BlockBytes;
         var wanted = p.ReadUInt32(fib);
-        var next = p.ReadUInt32(view, at + 16);
+        var first = p.ReadUInt32(view, at + 16);
         var seen = wanted == directory;
-        for (var visited = 0u; next != 0 && visited < blockCount; visited++)
+        // Where the previous call found its entry. Deleting, renaming or
+        // recycling that entry removes its record; the scan then continues
+        // with the records that preceded it, as SmartFilesystem 1.279 does.
+        var hintContainer = seen ? 0u : p.ReadUInt32(fib, ResumeContainerOffset);
+        var hintOffset = p.ReadUInt32(fib, ResumeOffsetOffset);
+        var hintNext = p.ReadUInt32(fib, ResumeNextOffset);
+        for (var pass = 0; pass < 2; pass++)
         {
-            view = View(ref p, next, ObjectId, metadata, blockCount);
-            if (view.IsNull || p.ReadUInt32(view, 12) != directory) return DOS.Error.DiskNotValidated;
-            var candidate = 0u;
-            var candidateOffset = 0;
-            var foundWanted = false;
-            for (var pos = 24; pos + 27 <= blockBytes;)
+            var next = first;
+            for (var visited = 0u; next != 0 && visited < blockCount; visited++)
             {
-                if (p.ReadUInt8(view, pos + 25) == 0) break;
-                var node = p.ReadUInt32(view, pos + 4);
-                if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following)) return DOS.Error.DiskNotValidated;
-                if (node == wanted)
+                var current = next;
+                view = View(ref p, current, ObjectId, metadata, blockCount);
+                if (view.IsNull || p.ReadUInt32(view, 12) != directory) return DOS.Error.DiskNotValidated;
+                next = p.ReadUInt32(view, 16);
+                // The previous entry's container became empty and was unlinked.
+                if (!seen && hintContainer != 0 && current == hintNext) seen = true;
+                var resume = !seen && hintContainer != 0 && current == hintContainer;
+                var candidate = 0u;
+                var candidateOffset = 0;
+                var foundWanted = false;
+                for (var pos = 24; pos + 27 <= blockBytes;)
                 {
-                    foundWanted = true;
-                    break;
+                    if (p.ReadUInt8(view, pos + 25) == 0) break;
+                    var node = p.ReadUInt32(view, pos + 4);
+                    if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following)) return DOS.Error.DiskNotValidated;
+                    if (node == wanted) { foundWanted = true; break; }
+                    if (resume && pos >= hintOffset) break;
+                    if ((p.ReadUInt8(view, pos + 24) & 1) == 0) { candidate = node; candidateOffset = pos; }
+                    pos = following;
                 }
-                if ((p.ReadUInt8(view, pos + 24) & 1) == 0) { candidate = node; candidateOffset = pos; }
-                pos = following;
+                if ((seen || foundWanted || resume) && candidate != 0)
+                {
+                    if (!ExamineObject(ref p, candidate, fib, view, candidateOffset, blockBytes)) return DOS.Error.DiskNotValidated;
+                    RecordResume(ref p, fib, current, (uint)candidateOffset, next);
+                    return DOS.Error.None;
+                }
+                if (foundWanted || resume) seen = true;
             }
-            if ((seen || foundWanted) && candidate != 0)
-                return ExamineObject(ref p, candidate, fib, view, candidateOffset, blockBytes)
-                    ? DOS.Error.None : DOS.Error.DiskNotValidated;
-            if (foundWanted) seen = true;
-            next = p.ReadUInt32(view, 16);
+            if (next != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            // The previous entry is gone and no usable position was recorded:
+            // every remaining entry still follows it, so list from the start.
+            seen = true; hintContainer = 0;
         }
-        return next != 0 ? DOS.Error.DiskNotValidated : seen ? DOS.Error.NoMoreEntries : DOS.Error.DiskNotValidated;
+        return DOS.Error.DiskNotValidated;
+    }
+
+    // FIB reserved words that let ExNext resume after its entry disappears.
+    internal const int ResumeContainerOffset = 248, ResumeOffsetOffset = 252, ResumeNextOffset = 256;
+
+    internal static void RecordResume<T>(ref T p, APTR fib, uint container, uint offset, uint next)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        p.WriteUInt32(fib, ResumeContainerOffset, container);
+        p.WriteUInt32(fib, ResumeOffsetOffset, offset);
+        p.WriteUInt32(fib, ResumeNextOffset, next);
     }
 
     public static bool CountUsed<T>(ref T p, APTR buffer, out uint used) where T : struct, IAmigaFileSystemPlatform

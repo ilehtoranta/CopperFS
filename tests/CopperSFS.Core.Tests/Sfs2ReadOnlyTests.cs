@@ -405,7 +405,8 @@ public sealed partial class Sfs2ReadOnlyTests
         uint cursor = 1; var names = new List<string>();
         while ((error = AmigaSmartFileSystemReadOnlyCore.ExamineNext(ref disk, 1, ref cursor, Meta, out entry)) == DOS.Error.None)
             names.Add(disk.Text(entry.Name, entry.NameLength));
-        Assert.Equal(DOS.Error.NoMoreEntries, error); Assert.Equal(new[] { "Docs", "LengthProbe" }, names);
+        Assert.Equal(DOS.Error.NoMoreEntries, error); // SmartFilesystem 1.279 lists each container last-first.
+        Assert.Equal(new[] { "LengthProbe", "Docs" }, names);
         Assert.True(AmigaSmartFileSystemReadOnlyCore.CountUsed(ref disk, Meta, out var used)); Assert.Equal(36u, used);
         Assert.Equal(0, disk.Writes); Assert.Equal(0, disk.Flushes);
         foreach (var (n, bytes) in before) Assert.Equal(bytes, image[n]);
