@@ -9,7 +9,8 @@ public sealed class Sfs2ReferenceFactAttribute : FactAttribute
     public Sfs2ReferenceFactAttribute()
     {
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("COPPERSFS_SFS2_REFERENCE_IMAGE")))
-            Skip = "Set COPPERSFS_SFS2_REFERENCE_IMAGE to an original-handler image from CopperSFS.Sfs2Reference.";
+            Skip = "Set COPPERSFS_SFS2_REFERENCE_IMAGE to an SFS2 partition image written by original SmartFilesystem 1.279 " +
+                "(for example an original-create disk.hdf from the Kickstart SFS reference lane).";
     }
 }
 

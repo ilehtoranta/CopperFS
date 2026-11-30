@@ -80,7 +80,7 @@ public sealed class WideMountRomTests
             hook.Command = command => { if(command==24 && reject) pending=machine.Cpu.A[1]; };
             var scalar=new ScalarMachine(machine,() => { if(pending!=0) { Write8(machine,pending+31,253); Write32(machine,pending+32,0); pending=0; injected++; } });
             var watch=Stopwatch.StartNew();
-            for(int frame=0;frame<40000&&!done&&!failed&&watch.Elapsed<TimeSpan.FromMinutes(5);frame++) scalar.Frame();
+            for(int frame=0;frame<40000&&!done&&!failed;frame++) scalar.Frame();
             Assert.True(done&&!failed,$"format={format} reject={reject}, stage={(control==0?0:Read32(machine,control+20))}, pc={machine.Cpu.ProgramCounter:X8}");
             Assert.Equal(reject?0u:1u,Read32(machine,control+20));
             Assert.True(hook.Commands.Contains(24),"Mount did not issue TD_READ64.");

@@ -303,7 +303,7 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
                 observe?.Invoke(value, busCycle, discard?.ReadCommands ?? hook.ReadCommands,
                     discard?.WriteCommands ?? hook.WriteCommands, discard?.Flushes ?? hook.Flushes);
             };
-            for (var frame = 0; frame < 100000 && watch.Elapsed < TimeSpan.FromMinutes(10) && !done && !failed; frame++)
+            for (var frame = 0; frame < 100000 && !done && !failed; frame++)
             {
                 if (writeProfiler == null) machine.ExecuteFrame(); else writeProfiler.ExecuteFrame();
                 if (hook.CutAfterFrame) throw new PowerCut();

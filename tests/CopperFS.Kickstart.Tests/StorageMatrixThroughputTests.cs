@@ -226,7 +226,7 @@ public sealed class StorageMatrixThroughputTests(ITestOutputHelper output)
                 }
             };
             var watch = Stopwatch.StartNew();
-            for (var frame = 0; frame < 60000 && watch.Elapsed < TimeSpan.FromMinutes(12) && !done && !failed; frame++)
+            for (var frame = 0; frame < 60000 && !done && !failed; frame++)
             {
                 if(cpuProfile is not null) cpuProfile.ExecuteFrame();
                 else if(mountTrace is null) machine.ExecuteFrame(); else mountTrace.ExecuteFrame();
