@@ -384,19 +384,9 @@ public static partial class AmigaFfsWriteCore
                 runCount = 0;
                 if (!FlushOfsTable(ref p, ref w, loadedTable, ref tableDirty)) return false;
                 loadedTable = 0;
-                if (!ReadWriteTable(ref p, ref w, table)) return Fail(ref w, DOS.Error.DiskNotValidated);
-                var next = p.ReadUInt32(w.Meta, g.Tail + 504);
-                if (next == 0)
-                {
-                    next = Allocate(ref p, ref w, in g); if (next == 0) return false;
-                    p.Clear(w.Meta, g.BlockBytes); p.WriteUInt32(w.Meta, 0, 16); p.WriteUInt32(w.Meta, 4, next);
-                    p.WriteUInt32(w.Meta, g.Tail + 500, r.Header); p.WriteUInt32(w.Meta, g.Tail + 508, 0xFFFFFFFD);
-                    if (!Put(ref p, ref w, next, w.Meta, 20) || !ReadWriteTable(ref p, ref w, table))
-                        return Fail(ref w, DOS.Error.DiskNotValidated);
-                    p.WriteUInt32(w.Meta, g.Tail + 504, next);
-                    if (!Put(ref p, ref w, table, w.Meta, 20)) return false;
-                }
-                table = next; tableIndex++;
+                table = NextWriteTable(ref p, ref w, in g, r.Header, table, tableIndex, oldBlocks);
+                if (table == 0) return false;
+                tableIndex++;
                 if (MountIndexEnabled && fileTables.IsNotNull) p.WriteUInt32(fileTables, (int)tableIndex * 4, table);
             }
             if (loadedTable != table)
@@ -544,15 +534,6 @@ public static partial class AmigaFfsWriteCore
             actual += count;
         }
         if (!FlushOfsTable(ref p, ref w, loadedTable, ref tableDirty)) return false;
-        if (MountIndexEnabled && w.RestoreFile != 0)
-        {
-            p.WriteUInt32(w.Index, AmigaFfsMountIndex.FileBlocks, newBlocks);
-            p.WriteUInt32(w.Index, AmigaFfsMountIndex.Tables, (newBlocks - 1) / g.TableEntries + 1);
-        }
-        if (newSize == size || sizePublished) return Finish(ref p, ref w, in g);
-        if (!Header(ref p, ref w, r.Header)) return false;
-        w.CacheParent = p.ReadUInt32(w.Meta, g.Tail + 500); w.CacheKey = r.Header;
-        p.WriteUInt32(w.Meta, g.Tail + 324, newSize);
-        return Put(ref p, ref w, r.Header, w.Meta, 20) && Finish(ref p, ref w, in g);
+        return FinishWrite(ref p, ref w, in g, r.Header, size, newSize, newBlocks, sizePublished);
     }
 }

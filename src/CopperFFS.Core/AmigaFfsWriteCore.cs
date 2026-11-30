@@ -2037,21 +2037,9 @@ public static partial class AmigaFfsWriteCore
                 runCount = 0;
                 if (!FlushOfsTable(ref p, ref w, loadedTable, ref tableDirty)) return false;
                 loadedTable = 0;
-                if (!ReadWriteTable(ref p, ref w, table)) return Fail(ref w, DOS.Error.DiskNotValidated);
-                var next = p.ReadUInt32(w.Meta, geometry.Tail + 504);
-                if (next == 0)
-                {
-                    // Only growth past the existing blocks may add a table.
-                    if ((tableIndex + 1) * tableEntries < oldBlocks) return Fail(ref w, DOS.Error.DiskNotValidated);
-                    next = Allocate(ref p, ref w, in geometry); if (next == 0) return false;
-                    p.Clear(w.Meta, geometry.BlockBytes); p.WriteUInt32(w.Meta, 0, 16); p.WriteUInt32(w.Meta, 4, next);
-                    p.WriteUInt32(w.Meta, 12, geometry.TableEntries); p.WriteUInt32(w.Meta, geometry.Tail + 500, r.Header); p.WriteUInt32(w.Meta, geometry.Tail + 508, 0xFFFFFFFD);
-                    if (!Put(ref p, ref w, next, w.Meta, 20) || !ReadWriteTable(ref p, ref w, table))
-                        return Fail(ref w, DOS.Error.DiskNotValidated);
-                    p.WriteUInt32(w.Meta, geometry.Tail + 504, next);
-                    if (!Put(ref p, ref w, table, w.Meta, 20)) return false;
-                }
-                table = next; tableIndex++;
+                table = NextWriteTable(ref p, ref w, in geometry, r.Header, table, tableIndex, oldBlocks);
+                if (table == 0) return false;
+                tableIndex++;
                 if (MountIndexEnabled && fileTables.IsNotNull) p.WriteUInt32(fileTables, (int)tableIndex * 4, table);
             }
             if (loadedTable != table)
@@ -2167,16 +2155,60 @@ public static partial class AmigaFfsWriteCore
             actual += count;
         }
         if (!FlushOfsTable(ref p, ref w, loadedTable, ref tableDirty)) return false;
+        return FinishWrite(ref p, ref w, in geometry, r.Header, size, newSize, newBlocks, sizePublished);
+    }
+
+    private static bool FinishWrite<T>(ref T p, ref Work w, in AmigaFfsGeometry geometry,
+        uint header, uint size, uint newSize, uint newBlocks, bool sizePublished)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
         if (MountIndexEnabled && w.RestoreFile != 0)
         {
             p.WriteUInt32(w.Index, AmigaFfsMountIndex.FileBlocks, newBlocks);
             p.WriteUInt32(w.Index, AmigaFfsMountIndex.Tables, (newBlocks - 1) / geometry.TableEntries + 1);
         }
         if (newSize == size || sizePublished) return Finish(ref p, ref w, in geometry);
-        if (!Header(ref p, ref w, r.Header)) return false;
-        w.CacheParent = p.ReadUInt32(w.Meta, geometry.Tail + 500); w.CacheKey = r.Header;
+        if (!Header(ref p, ref w, header)) return false;
+        w.CacheParent = p.ReadUInt32(w.Meta, geometry.Tail + 500);
+        w.CacheKey = header;
         p.WriteUInt32(w.Meta, geometry.Tail + 324, newSize);
-        return Put(ref p, ref w, r.Header, w.Meta, 20) && Finish(ref p, ref w, in geometry);
+        return Put(ref p, ref w, header, w.Meta, 20) && Finish(ref p, ref w, in geometry);
+    }
+
+    private static uint NextWriteTable<T>(ref T p, ref Work w, in AmigaFfsGeometry geometry,
+        uint header, uint table, uint tableIndex, uint oldBlocks)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (!ReadWriteTable(ref p, ref w, table))
+        {
+            w.Error = DOS.Error.DiskNotValidated;
+            return 0;
+        }
+        var next = p.ReadUInt32(w.Meta, geometry.Tail + 504);
+        if (next != 0) return next;
+
+        var ffs = (w.DosType & 1) != 0;
+        // FFS may only extend the table chain past its existing blocks.
+        if (ffs && (tableIndex + 1) * geometry.TableEntries < oldBlocks)
+        {
+            w.Error = DOS.Error.DiskNotValidated;
+            return 0;
+        }
+        next = Allocate(ref p, ref w, in geometry);
+        if (next == 0) return 0;
+        p.Clear(w.Meta, geometry.BlockBytes);
+        p.WriteUInt32(w.Meta, 0, 16);
+        p.WriteUInt32(w.Meta, 4, next);
+        if (ffs) p.WriteUInt32(w.Meta, 12, geometry.TableEntries);
+        p.WriteUInt32(w.Meta, geometry.Tail + 500, header);
+        p.WriteUInt32(w.Meta, geometry.Tail + 508, 0xFFFFFFFD);
+        if (!Put(ref p, ref w, next, w.Meta, 20) || !ReadWriteTable(ref p, ref w, table))
+        {
+            w.Error = DOS.Error.DiskNotValidated;
+            return 0;
+        }
+        p.WriteUInt32(w.Meta, geometry.Tail + 504, next);
+        return Put(ref p, ref w, table, w.Meta, 20) ? next : 0;
     }
 
     private static uint VerifiedRun<T>(ref T p, APTR index, uint header, APTR keys, uint first, uint count)
