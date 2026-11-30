@@ -31,6 +31,10 @@ public static partial class AmigaSmartFileSystemWriteCore
         public int FreeDelta;
         internal int RecycledFilesDelta, RecycledBlocksDelta;
         public bool CaseSensitive, Recycling, PreserveBitmap, JournalActive;
+        /// <summary>When set, new objects and the directories whose entries change
+        /// are dated Now (seconds since 1978), as SmartFilesystem 1.279 does.</summary>
+        public bool StampTime;
+        public uint Now;
         public DOS.Error Error;
         internal uint BlockBytes, BlockCount, ReservedBlocks;
         internal uint OriginalBitmap, OriginalBitmapImage;
@@ -1076,7 +1080,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         p.Clear(APTR.FromPointer(image.Raw + (uint)at), (uint)entryBytes);
         if (preserved.IsNotNull)
             p.Copy(APTR.FromPointer(preserved.Raw + (uint)preservedAt), APTR.FromPointer(image.Raw + (uint)at), 25);
-        else p.WriteUInt32(image, at + 8, 15);
+        else { p.WriteUInt32(image, at + 8, 15); if (w.StampTime) p.WriteUInt32(image, at + 20, w.Now); }
         p.WriteUInt32(image, at + 4, node);
         if (preserved.IsNull) p.WriteUInt8(image, at + 24, directory ? (byte)128 : (byte)0);
         var nameTarget = APTR.FromPointer(image.Raw + (uint)at + 25);
@@ -1137,7 +1141,7 @@ public static partial class AmigaSmartFileSystemWriteCore
             ReplaceWord(ref p, hashImage, hashOffset, node);
             if (!PutSealed(ref p, ref w, hashTable, hashImage)) return false;
         }
-        if (!Finish(ref p, ref w)) return false;
+        if (!StampObject(ref p, ref w, r.Directory) || !Finish(ref p, ref w)) return false;
         if (w.Buffered.IsNotNull)
         {
             // The next Write can reuse the record just inserted. All other
@@ -1834,7 +1838,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         ReplaceHalf(ref p, nodeImage, nodeSlot + 8, 0);
         return PutSealed(ref p, ref w, leafBlock, nodeImage) &&
             UpdateNodeFullness(ref p, ref w, w.NodeRoot, node, 0, out _) &&
-            ExciseObject(ref p, ref w, objectContainer, at, node) && Finish(ref p, ref w);
+            ExciseObject(ref p, ref w, objectContainer, at, node) && StampObject(ref p, ref w, parent) && Finish(ref p, ref w);
     }
 
     private static bool RenameOperation<T>(ref T p, ref Work w, ref Request r, bool recycling = false, int recycledAt = 0, uint recycledNameLength = 0, bool replacement = false)
@@ -1935,7 +1939,23 @@ public static partial class AmigaSmartFileSystemWriteCore
             ReplaceWord(ref p, hashImage, hashAt, r.Node);
             if (!PutSealed(ref p, ref w, hashTable, hashImage)) return false;
         }
+        if (!StampObject(ref p, ref w, oldParent) || (r.Directory != oldParent && !StampObject(ref p, ref w, r.Directory))) return false;
         return replacement || Finish(ref p, ref w);
+    }
+
+    // Date a directory whose entries changed, inside the open transaction.
+    private static bool StampObject<T>(ref T p, ref Work w, uint node)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (!w.StampTime) return true;
+        var view = ObjectView(ref p, ref w, node, w.Meta, out var at);
+        if (view.IsNull) return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (p.ReadUInt32(view, at + 20) == w.Now) return true;
+        var container = p.ReadUInt32(view, 8);
+        var image = Edit(ref p, ref w, container, ObjectId, w.Meta);
+        if (image.IsNull) return false;
+        ReplaceWord(ref p, image, at + 20, w.Now);
+        return PutSealed(ref p, ref w, container, image);
     }
 
     // The caller has checked the date buffer and resolved the object first.

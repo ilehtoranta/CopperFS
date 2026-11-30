@@ -525,7 +525,7 @@ public static class CorrectnessProbe
     }
 
     internal static int Mount(APTR control, uint kind, bool floppy = false, bool unknown = false, uint hardDiskHighCylinder = 127, uint sfs2ReservedBlocks = 1,
-        bool romFileSystem = false)
+        bool romFileSystem = false, uint classicSfsReservedBlocks = 2)
     {
         var suppliedCylinders = APTR.ReadUInt32(control, 408);
         if (suppliedCylinders != 0) hardDiskHighCylinder = suppliedCylinders - 1;
@@ -578,7 +578,7 @@ public static class CorrectnessProbe
         APTR.WriteUInt32(environment, DosLayout.DosEnvec.Surfaces, 2);
         APTR.WriteUInt32(environment, DosLayout.DosEnvec.SectorsPerBlock, 1);
         APTR.WriteUInt32(environment, DosLayout.DosEnvec.BlocksPerTrack, kind >= 20 ? 22u : kind >= 10 ? 11u : 128u);
-        APTR.WriteUInt32(environment, DosLayout.DosEnvec.Reserved, format == 3 ? sfs2ReservedBlocks : 2u);
+        APTR.WriteUInt32(environment, DosLayout.DosEnvec.Reserved, format == 3 ? sfs2ReservedBlocks : format == 2 ? classicSfsReservedBlocks : 2u);
         APTR.WriteUInt32(environment, DosLayout.DosEnvec.HighCylinder, kind >= 10 ? 79u : hardDiskHighCylinder);
         var requestedBuffers = APTR.ReadUInt32(control, 404);
         APTR.WriteUInt32(environment, DosLayout.DosEnvec.NumberOfBuffers, requestedBuffers == 0 ? 32u : requestedBuffers);

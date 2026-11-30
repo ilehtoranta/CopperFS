@@ -27,6 +27,10 @@ public static partial class AmigaSmartFileSystem2WriteCore
         public long FreeDelta;
         // PreserveBitmap remains for caller compatibility; object moves now preserve Data.
         public bool CaseSensitive, PreserveBitmap, JournalActive;
+        /// <summary>When set, new objects and the directories whose entries change
+        /// are dated Now (seconds since 1978), as SmartFilesystem 1.279 does.</summary>
+        public bool StampTime;
+        public uint Now;
         public DOS.Error Error;
         // Only ExecuteTrst enables this while writing to its private RAM overlay.
         internal bool RedoStaging, GroupStaging;
@@ -739,7 +743,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         for (var i = 0; i < entryBytes; i++) p.WriteUInt8(w.Meta, at + i, 0);
         if (preserved.IsNotNull)
             for (var i = 0; i < 27; i++) p.WriteUInt8(w.Meta, at + i, p.ReadUInt8(preserved, preservedAt + i));
-        else p.WriteUInt32(w.Meta, at + 8, 15);
+        else { p.WriteUInt32(w.Meta, at + 8, 15); if (w.StampTime) p.WriteUInt32(w.Meta, at + 22, w.Now); }
         p.WriteUInt32(w.Meta, at + 4, node);
         if (preserved.IsNull) p.WriteUInt8(w.Meta, at + 26, directory ? (byte)128 : (byte)0);
         for (var i = 0u; i < r.Length; i++) p.WriteUInt8(w.Meta, at + 27 + (int)i, p.ReadUInt8(r.Name, (int)i));
@@ -788,7 +792,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.WriteUInt32(w.Meta, hashOffset, node);
             if (!Put(ref p, ref w, hashTable, w.Meta)) return false;
         }
-        if (!Finish(ref p, ref w)) return false;
+        if (!StampObject(ref p, ref w, r.Directory) || !Finish(ref p, ref w)) return false;
         r.Node = node; return true;
     }
 
@@ -1261,7 +1265,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         p.WriteUInt32(w.Data, nodeSlot, 0); p.WriteUInt32(w.Data, nodeSlot + 4, 0); p.WriteUInt16(w.Data, nodeSlot + 8, 0);
         return Put(ref p, ref w, leafBlock, w.Data) &&
             UpdateNodeFullness(ref p, ref w, w.NodeRoot, node, 0, out _) &&
-            ExciseObject(ref p, ref w, objectContainer, at, node) && Finish(ref p, ref w);
+            ExciseObject(ref p, ref w, objectContainer, at, node) && StampObject(ref p, ref w, parent) && Finish(ref p, ref w);
     }
 
     public static bool Rename<T>(ref T p, ref Work w, ref Request r)
@@ -1325,7 +1329,19 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.WriteUInt32(w.Meta, hashAt, r.Node);
             if (!Put(ref p, ref w, hashTable, w.Meta)) return false;
         }
+        if (!StampObject(ref p, ref w, oldParent) || (r.Directory != oldParent && !StampObject(ref p, ref w, r.Directory))) return false;
         return Finish(ref p, ref w);
+    }
+
+    // Date a directory whose entries changed, inside the open transaction.
+    private static bool StampObject<T>(ref T p, ref Work w, uint node)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (!w.StampTime) return true;
+        if (!Sfs2Layout.Object(ref p, node, w.Meta, out var at)) return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (p.ReadUInt32(w.Meta, at + 22) == w.Now) return true;
+        p.WriteUInt32(w.Meta, at + 22, w.Now);
+        return Put(ref p, ref w, p.ReadUInt32(w.Meta, 8), w.Meta);
     }
 
     public static bool SetMetadata<T>(ref T p, ref Work w, ref Request r, DosPacketAction action)

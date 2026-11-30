@@ -54,6 +54,7 @@ public static partial class NativeAmigaFileSystem
     // the root may be invalid and needs the validator once the device works.
     internal const int FfsDeviceError = FfsSoftKey + 4, FfsNeedsValidation = FfsDeviceError + 4;
     private const uint MountStateBytes = FfsNeedsValidation + 4;
+    internal const int SmartNowOffset = FfsNow;
 #if COPPERFS_FFS_INDEX64
     internal const uint FfsIndexBytes = 64 * 1024;
 #elif COPPERFS_FFS_INDEX1024
@@ -62,7 +63,9 @@ public static partial class NativeAmigaFileSystem
     internal const uint FfsIndexBytes = 256 * 1024;
 #endif
 #else
-    private const uint MountStateBytes = BaseStateBytes;
+    // A DateStamp the handler fills before each SFS mutation.
+    internal const int SmartNowOffset = (int)BaseStateBytes;
+    private const uint MountStateBytes = BaseStateBytes + 12;
 #endif
 #if COPPERFS_AUTOTRIM
 #if COPPERFS_FFS_HANDLER
@@ -1618,7 +1621,24 @@ public static partial class NativeAmigaFileSystem
         work.Buffered = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartWriteBufferOffset));
         work.JournalCursor = APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartJournalCursorOffset);
         work.AllocationCursor = APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartAllocationCursorOffset);
+#if COPPERSTART_SFS_STANDALONE
+        // SmartFilesystem 1.279 dates new objects and the directories it changes.
+        var now = APTR.FromPointer(state.Raw + SmartNowOffset);
+        global::Amiga.DOS.DateStamp(now);
+        work.StampTime = true;
+        work.Now = APTR.ReadUInt32(now, 0) * 86400 + APTR.ReadUInt32(now, 4) * 60 + APTR.ReadUInt32(now, 8) / 50;
+#endif
     }
+
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+    // SmartFilesystem 1.279 dates a file when a handle that changed it closes.
+    private static void StampClosedSmartFile(APTR state, uint key)
+    {
+        InitializeSmartWriteWork(state, out var w);
+        var r = new AmigaSmartFileSystemWriteCore.Request { Node = key, Buffer = APTR.FromPointer(state.Raw + SmartNowOffset) };
+        NativeSfsExtension.SetMetadata(state, ref w, ref r, DosPacketAction.SetDate);
+    }
+#endif
 
     internal static bool HasBufferedWrites(APTR state)
     {
@@ -3248,6 +3268,9 @@ public static partial class NativeAmigaFileSystem
                 var retired = Object(state, a, action == DosPacketAction.End);
                 if (retired.IsNull && a != 0) { error = DOS.Error.InvalidLock; break; }
                 var changedKey = retired.IsNotNull && action == DosPacketAction.End && APTR.ReadUInt32(retired, 40) != 0 ? APTR.ReadUInt32(retired, 4) : 0;
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+                if (changedKey != 0 && (SpecializeFormat ? FormatIsSmart : Smart(state))) StampClosedSmartFile(state, changedKey);
+#endif
 #if COPPERSTART_SFS_TRST_BUFFERED || COPPERSTART_SFS2_TRST_GROUPED
                 if (changedKey != 0 && (SpecializeFormat ? FormatIsSmart : Smart(state)) &&
 #if COPPERFS_SFS_GROUPED

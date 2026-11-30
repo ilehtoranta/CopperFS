@@ -77,6 +77,16 @@ public sealed partial class OriginalHandlerCorrectnessTests
         return (results, mismatches);
     }
 
+    // Which objects get a new modification date after create, write+close,
+    // rename, protect, create+delete, mkdir and update (DateStampProbe words).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalDateStamps(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("stamps", media, "DateStampProbe", null, [""], _ => true, 21);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("stamps", media));
+    }
+
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]
     public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)
