@@ -1,0 +1,88 @@
+using System.Text.Json;
+
+namespace CopperFS.Kickstart.Tests;
+
+// Original SmartFilesystem 1.279 is the reference for CopperSFS DOS packet
+// behaviour on SFS\0 and SFS\2 media. Each probe phase runs once with the
+// original handler and once with the candidate, on identical media bytes.
+public static class SfsReference
+{
+    public const string Requirement = "Supply a licensed Kickstart 3.1 ROM, COPPERFS_ORIGINAL_SFS (SmartFilesystem 1.279), " +
+        "COPPERFS_SFS_HANDLER (CopperSFS) and COPPERFS_SFS2_HANDLER (CopperSFS built with -Sfs2).";
+
+    public static bool Available =>
+        File.Exists(Environment.GetEnvironmentVariable("COPPERSHARP_KICKSTART31_ROM")) &&
+        File.Exists(Environment.GetEnvironmentVariable("COPPERFS_ORIGINAL_SFS")) &&
+        File.Exists(Environment.GetEnvironmentVariable("COPPERFS_SFS_HANDLER")) &&
+        File.Exists(Environment.GetEnvironmentVariable("COPPERFS_SFS2_HANDLER"));
+
+    public static string Original => Environment.GetEnvironmentVariable("COPPERFS_ORIGINAL_SFS")!;
+
+    public static string Candidate(string media) =>
+        Environment.GetEnvironmentVariable(media == "sfs" ? "COPPERFS_SFS_HANDLER" : "COPPERFS_SFS2_HANDLER")!;
+
+    public static string Stem(string media) => media == "sfs" ? "Sfs" : "Sfs2";
+
+    public static uint Kind(string media) => media == "sfs" ? 2u : 3u;
+
+    public static byte[] Media(string media) => media == "sfs" ? ReadMedia.Sfs() : ReadMedia.Sfs2();
+
+    public static string Root(string name, string media) =>
+        Path.Combine(Environment.GetEnvironmentVariable("COPPERFS_SFS_REFERENCE_ARTIFACTS") is { Length: > 0 } configured
+            ? configured : Path.Combine(Path.GetTempPath(), "copperfs-sfs-reference"), name, media);
+}
+
+public sealed class SfsReferenceFactAttribute : FactAttribute
+{
+    public SfsReferenceFactAttribute() { if (!SfsReference.Available) Skip = SfsReference.Requirement; }
+}
+
+public sealed class SfsReferenceTheoryAttribute : TheoryAttribute
+{
+    public SfsReferenceTheoryAttribute() { if (!SfsReference.Available) Skip = SfsReference.Requirement; }
+}
+
+public sealed partial class OriginalHandlerCorrectnessTests
+{
+    // Run the probe's setup phase with the original handler, then each phase
+    // with both handlers on copies of the result. Returns the per-phase probe
+    // words and the phases whose results differ.
+    private async System.Threading.Tasks.Task<(Dictionary<string, Dictionary<string, uint[]>> Results, List<string> Mismatches)>
+        CompareWithOriginalSfs(string name, string media, string probe, string? setup, IEnumerable<string> phases,
+            Func<string, bool> writes, int words, byte[]? initial = null)
+    {
+        var root = SfsReference.Root(name, media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var profile = media == "sfs" ? "sfs" : "sfs2";
+        var stem = SfsReference.Stem(media);
+        var image = initial ?? SfsReference.Media(media);
+        if (setup != null) image = await Run(root, profile, "original-" + setup.ToLowerInvariant(), SfsReference.Original, image, true,
+            probe + "::" + stem + setup);
+        var results = new Dictionary<string, Dictionary<string, uint[]>>();
+        var mismatches = new List<string>();
+        foreach (var phase in phases)
+        {
+            var arms = new Dictionary<string, uint[]>();
+            foreach (var (arm, handler) in new[] { ("Original", SfsReference.Original), ("Copper", SfsReference.Candidate(media)) })
+            {
+                var label = arm.ToLowerInvariant() + "-" + phase.ToLowerInvariant();
+                await Run(root, profile, label, handler, image, writes(phase), probe + "::" + stem + phase);
+                arms[arm] = ProbeData(root, label).Take(words).ToArray();
+                output.WriteLine($"{media} {phase} {arm}: " + string.Join(",", arms[arm]));
+            }
+            results[phase] = arms;
+            if (!arms["Original"].SequenceEqual(arms["Copper"])) mismatches.Add(phase);
+        }
+        File.WriteAllText(Path.Combine(root, name + ".json"), JsonSerializer.Serialize(results, Json));
+        return (results, mismatches);
+    }
+
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("exnext", media, "ExNextProbe", "Create", ["Keys"], _ => false, 16);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279: " + string.Join(", ", mismatches) +
+            "; see " + SfsReference.Root("exnext", media));
+    }
+}
