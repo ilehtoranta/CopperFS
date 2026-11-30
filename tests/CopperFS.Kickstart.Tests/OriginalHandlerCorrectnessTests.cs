@@ -360,7 +360,9 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
         entry.StartsWith("IdleProbe::", StringComparison.Ordinal) || entry.StartsWith("DateStampProbe::", StringComparison.Ordinal) ||
         entry.StartsWith("ErrorCodeProbe::", StringComparison.Ordinal) || entry.StartsWith("FibProbe::", StringComparison.Ordinal) ||
         entry.StartsWith("ExAllProbe::", StringComparison.Ordinal) || entry.StartsWith("MiscPacketProbe::", StringComparison.Ordinal) ||
-        entry.StartsWith("LongNameProbe::", StringComparison.Ordinal);
+        entry.StartsWith("LongNameProbe::", StringComparison.Ordinal) || entry.StartsWith("PendingTrimProbe::", StringComparison.Ordinal) ||
+        // SFS reference-lane probes (SfsReferenceTests): SfsXxxProbe::.
+        entry.StartsWith("Sfs", StringComparison.Ordinal) && entry.Contains("Probe::", StringComparison.Ordinal);
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
     private class WritableHook(Action<FileStream>? afterFlush = null) : IAmigaHardfileIoHook

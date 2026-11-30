@@ -66,6 +66,10 @@ public static partial class AmigaSmartFileSystemWriteCore
         if (!p.QueryDiscard(control, out result.Limits)) return Fail(ref w, DOS.Error.ActionNotKnown);
         if (!result.Limits.Valid) return Fail(ref w, DOS.Error.BadNumber);
         if (flags == AmigaSmartFileSystemTrimPacket.QueryOnly) return true;
+        // An attached redo overlay is an accepted, unpublished TRST group: its
+        // bitmap frees blocks the durable checkpoint still references, and a
+        // device flush cannot publish it. The caller must commit it first.
+        if (p.RedoOverlay.IsNotNull) return Fail(ref w, DOS.Error.DiskNotValidated);
         if (p.WriteProtected()) return Fail(ref w, DOS.Error.DiskWriteProtected);
 
         if (!committed && !AmigaTrimValidation.Current(ref p, validation))
