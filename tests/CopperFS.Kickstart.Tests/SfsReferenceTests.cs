@@ -87,11 +87,23 @@ public sealed partial class OriginalHandlerCorrectnessTests
         Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("stamps", media));
     }
 
+    // Every notification SmartFilesystem 1.279 sends must also arrive from
+    // CopperSFS (NotifyProbe bits). Extra signals only make a client re-read.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsSendsEveryOriginalNotification(string media)
+    {
+        var (results, _) = await CompareWithOriginalSfs("notify", media, "NotifyProbe", null, [""], _ => true, NotifyProbe.Steps + 1);
+        var original = results[""]["Original"]; var copper = results[""]["Copper"];
+        Assert.True(original[0] == copper[0] && original.Zip(copper).All(pair => (pair.First & ~pair.Second) == 0),
+            "SmartFilesystem 1.279 notified a watch CopperSFS did not; see " + SfsReference.Root("notify", media));
+    }
+
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]
     public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)
     {
-        var (_, mismatches) = await CompareWithOriginalSfs("exnext", media, "ExNextProbe", "Create", ["Keys"], _ => false, 16);
+        var (_, mismatches) = await CompareWithOriginalSfs("exnext", media, "ExNextProbe", "Create", ["Keys", "DeleteAll"], phase => phase != "Keys", 16);
         Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279: " + string.Join(", ", mismatches) +
             "; see " + SfsReference.Root("exnext", media));
     }

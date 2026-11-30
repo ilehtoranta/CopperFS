@@ -253,6 +253,7 @@ public static partial class NativeAmigaFileSystem
 #else
     private const bool SpecializeFormat = false, FormatIsSmart = false;
 #endif
+    internal static bool SmartVolume(APTR state) => SpecializeFormat ? FormatIsSmart : Smart(state);
     private static bool Smart(APTR state) =>
 #if COPPERFS_DD_FLOPPY_ONLY
         false;

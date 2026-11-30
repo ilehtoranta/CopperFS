@@ -1,4 +1,5 @@
 using Amiga;
+using CopperSFS;
 
 namespace CopperStart.Dos;
 
@@ -17,6 +18,11 @@ internal static class NativeFileSystemNotifications
     {
         var name = APTR.FromPointer(APTR.ReadUInt32(request, DosNotifyRequestStateFieldsCodec.FullNameOffset)); var length = 0u;
         while (APTR.ReadUInt8(name, (int)length) != 0) length++;
+#if !COPPERSTART_FFS_ONLY
+        // SFS paths resolve through the SFS namespace; object keys are node numbers.
+        if (NativeAmigaFileSystem.SmartVolume(state))
+            return NativeSfsExtension.Resolve(state, AmigaSmartFileSystemCore.RootNode, name, length, out error);
+#endif
         var p = new NativeFileSystemPlatform(state);
         return AmigaDiskFileSystemCore.Resolve(ref p, p.Geometry.RootBlock, name, length,
             R(state, NativeAmigaFileSystem.DosTypeOffset), NativeAmigaFileSystem.Metadata(state), out error);
@@ -135,9 +141,7 @@ internal static class NativeFileSystemNotifications
     internal static void Changed(APTR state, uint changed, uint oldParent = 0, bool removed = false)
     {
         if (R(state, Watches) == 0) return;
-        var p = new NativeFileSystemPlatform(state); var metadata = NativeAmigaFileSystem.Metadata(state);
-        var parent = changed != 0 && AmigaDiskFileSystemCore.Header(ref p, changed, metadata)
-            ? p.ReadUInt32(metadata, ((int)p.BlockBytes - 512) + 500) : 0;
+        var parent = Parent(state, changed);
         for (var watch = APTR.FromPointer(R(state, Watches)); watch.IsNotNull; watch = APTR.FromPointer(R(watch, 0)))
         {
             var previous = R(watch, Key);
@@ -145,6 +149,18 @@ internal static class NativeFileSystemNotifications
             W(watch, Key, current);
             if (previous != current || current != 0 && (current == changed || current == parent || current == oldParent)) Send(state, watch);
         }
+    }
+
+    private static uint Parent(APTR state, uint changed)
+    {
+        if (changed == 0) return 0;
+#if !COPPERSTART_FFS_ONLY
+        if (NativeAmigaFileSystem.SmartVolume(state))
+            return NativeSfsExtension.Describe(state, changed, out _, out _, out var smartParent) ? smartParent : 0;
+#endif
+        var p = new NativeFileSystemPlatform(state); var metadata = NativeAmigaFileSystem.Metadata(state);
+        return AmigaDiskFileSystemCore.Header(ref p, changed, metadata)
+            ? p.ReadUInt32(metadata, ((int)p.BlockBytes - 512) + 500) : 0;
     }
 
     private static class WireCodec
