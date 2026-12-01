@@ -452,10 +452,22 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         return node;
     }
 
+    /// <summary>As ResolveInformation, but a final soft link fails with ERROR_IS_SOFT_LINK,
+    /// as Lock and Open of a link do. dos.library then reads it with ACTION_READ_LINK.</summary>
+    public static uint ResolveFollowable<T>(ref T p, uint directory, APTR name, uint length, APTR metadata,
+        LookupRoot lookup, out ulong size, out bool isDirectory, out uint parent, out uint firstExtent, out DOS.Error error)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        var node = ResolveRecord(ref p, directory, name, length, metadata, true, lookup, out var info, out error);
+        size = info.Size; isDirectory = info.Directory; parent = info.Parent; firstExtent = info.FirstExtent;
+        if (node != 0 && info.SoftLink) { error = DOS.Error.IsSoftLink; return 0; }
+        return node;
+    }
+
     private struct ObjectInformation
     {
         public ulong Size;
-        public bool Directory;
+        public bool Directory, SoftLink;
         public uint Parent, FirstExtent;
     }
 
@@ -465,7 +477,7 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         info = default;
         var flags = p.ReadUInt8(record, at + 24 + v.Extra);
         if (!ObjectSize(ref p, v, record, at, flags, out var size)) return false;
-        info.Size = size; info.Directory = (flags & 128) != 0; info.Parent = p.ReadUInt32(record, 12);
+        info.Size = size; info.Directory = (flags & 128) != 0; info.SoftLink = (flags & 64) != 0; info.Parent = p.ReadUInt32(record, 12);
         if ((flags & (128 | 64)) == 0) info.FirstExtent = p.ReadUInt32(record, at + 12);
         return true;
     }
@@ -505,7 +517,8 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
                 if ((flags & 128) == 0)
                 {
                     if (!ObjectSize(ref p, v, record, at, flags, out _)) goto corrupt;
-                    error = DOS.Error.ObjectWrongType; return 0;
+                    // dos.library follows a soft link through ACTION_READ_LINK.
+                    error = (flags & 64) != 0 ? DOS.Error.IsSoftLink : DOS.Error.ObjectWrongType; return 0;
                 }
                 if (p.ReadUInt8(name, (int)start) == '/')
                 {

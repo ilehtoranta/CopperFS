@@ -46,6 +46,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
         public uint Directory, Node, Length;
         public ulong Position;
         public APTR Name, Buffer;
+        /// <summary>Create a soft link to this C string (LinkLength bytes) instead of a file.</summary>
+        public APTR LinkTarget;
+        public uint LinkLength;
     }
 
     private static bool Fail(ref Work w, DOS.Error error) { w.Error = error; return false; }
@@ -697,7 +700,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
 
     private static bool InsertObject<T>(ref T p, ref Work w, ref Request r, bool directory, uint node,
         APTR preserved, int preservedAt, APTR comment, uint commentLength,
-        out uint container, out uint hashTable)
+        out uint container, out uint hashTable, uint linkBlock = 0)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         container = hashTable = 0;
@@ -747,7 +750,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
             for (var i = 0; i < 27; i++) p.WriteUInt8(w.Meta, at + i, p.ReadUInt8(preserved, preservedAt + i));
         else { p.WriteUInt32(w.Meta, at + 8, 15); if (w.StampTime) p.WriteUInt32(w.Meta, at + 22, w.Now); }
         p.WriteUInt32(w.Meta, at + 4, node);
-        if (preserved.IsNull) p.WriteUInt8(w.Meta, at + 26, directory ? (byte)128 : (byte)0);
+        if (preserved.IsNull) p.WriteUInt8(w.Meta, at + 26, directory ? (byte)128 : linkBlock != 0 ? (byte)64 : (byte)0);
+        if (linkBlock != 0) p.WriteUInt32(w.Meta, at + 12, linkBlock);
         for (var i = 0u; i < r.Length; i++) p.WriteUInt8(w.Meta, at + 27 + (int)i, p.ReadUInt8(r.Name, (int)i));
         for (var i = 0u; i < commentLength; i++)
             p.WriteUInt8(w.Meta, at + 28 + (int)r.Length + (int)i, p.ReadUInt8(comment, (int)i));
@@ -757,6 +761,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     public static bool Create<T>(ref T p, ref Work w, ref Request r, bool directory)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
+        if (r.LinkLength != 0 && (directory || r.LinkLength > p.BlockBytes - 25 || !p.IsMapped(r.LinkTarget, r.LinkLength)))
+            return Fail(ref w, directory || r.LinkLength <= p.BlockBytes - 25 ? DOS.Error.BadNumber : DOS.Error.LineTooLong);
         if (!Prepare(ref p, ref w) || !Parent(ref p, ref w, ref r)) return false;
         var existing = Sfs2Layout.Resolve(ref p, r.Directory, r.Name, r.Length, w.Meta, out var error);
         if (existing != 0) return Fail(ref w, DOS.Error.ObjectExists);
@@ -772,8 +778,19 @@ public static partial class AmigaSmartFileSystem2WriteCore
             if (w.Error != DOS.Error.None || !GrowNodeRoot(ref p, ref w) ||
                 !FindFreeNode(ref p, ref w, out node, out leaf, out slot)) return false;
         }
+        var linkBlock = 0u;
+        if (r.LinkLength != 0 && !directory)
+        {
+            // SmartFilesystem 1.279 SLNK: parent node at 12, target text at 24.
+            linkBlock = AllocateAdmin(ref p, ref w);
+            if (linkBlock == 0) return false;
+            p.Clear(w.Data, p.BlockBytes);
+            p.WriteUInt32(w.Data, 0, AmigaSmartFileSystemWriteCore.SoftLinkId); p.WriteUInt32(w.Data, 8, linkBlock); p.WriteUInt32(w.Data, 12, node);
+            for (var i = 0u; i < r.LinkLength; i++) p.WriteUInt8(w.Data, 24 + (int)i, p.ReadUInt8(r.LinkTarget, (int)i));
+            if (!Put(ref p, ref w, linkBlock, w.Data)) return false;
+        }
         if (!InsertObject(ref p, ref w, ref r, directory, node, APTR.Null, 0, APTR.Null, 0,
-            out var container, out var hashTable)) return false;
+            out var container, out var hashTable, linkBlock)) return false;
         var hash = Hash(ref p, ref w, r.Name, r.Length);
         var oldHead = 0u;
         var hashOffset = 0;
@@ -1247,7 +1264,6 @@ public static partial class AmigaSmartFileSystem2WriteCore
             }
             if (block != 0) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
-        else if ((bits & 64) != 0) return Fail(ref w, DOS.Error.ObjectWrongType);
         if (!Begin(ref p, ref w)) return false;
         if ((bits & 128) != 0)
         {
@@ -1261,6 +1277,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
             }
             if (directoryHash != 0 && !FreeAdmin(ref p, ref w, directoryHash)) return false;
         }
+        else if ((bits & 64) != 0) { if (first != 0 && !FreeAdmin(ref p, ref w, first)) return false; }
         else if (!FreeFile(ref p, ref w, first)) return false;
         if (!RemoveHash(ref p, ref w, parent, node, hash) ||
             !NodeSlot(ref p, ref w, node, w.Data, out var leafBlock, out var nodeSlot)) return false;

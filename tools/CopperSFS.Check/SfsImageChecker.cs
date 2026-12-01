@@ -267,7 +267,8 @@ public sealed class SfsImageChecker
             var name = Encoding.Latin1.GetString(data, nameAt, endName - nameAt);
             Require(!name.Any(c => c < 32 || c is ':' or '/'), "Invalid name character.");
             var flags = data[offset + 24 + extra];
-            Require((flags & (8 | 32 | 64)) == 0, "Ring lists and links are not supported by this checker.");
+            Require((flags & (8 | 32)) == 0, "Ring lists and hard links are not supported by this checker.");
+            Require((flags & (64 | 128)) != (64 | 128), "Object is both a directory and a soft link.");
             var size = sfs2 && (flags & 128) == 0 ? ((ulong)U32(data, offset + 16) << 16) | U16(data, offset + 20) : U32(data, offset + 16);
             result.Add(new(node, container, U32(data, offset + 12), size,
                 U32(data, offset + 8), U32(data, offset + 20 + extra), U16(data, offset), U16(data, offset + 2),
@@ -304,6 +305,15 @@ public sealed class SfsImageChecker
                 Walk(child, path == "/" ? "/" + child.Name : path + "/" + child.Name, depth + 1, obj.Node);
             }
             if (obj.Value != 0) hashes.Add((obj.Value, obj.Node, children.Select(c => (c.Node, c.Name)).ToList()));
+        }
+        else if ((obj.Flags & 64) != 0)
+        {
+            // SLNK block: owner node at 12, NUL-terminated target text at 24.
+            var link = Meta(obj.Value, "SLNK");
+            Require(U32(link, 12) == obj.Node, $"{path}: soft link block has the wrong owner.");
+            var end = Array.IndexOf(link, (byte)0, 24, bytes - 24);
+            Require(end > 24, $"{path}: soft link target is empty or unterminated.");
+            digest = "link:" + Encoding.Latin1.GetString(link, 24, end - 24);
         }
         else
         {

@@ -99,6 +99,20 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "SmartFilesystem 1.279 notified a watch CopperSFS did not; see " + SfsReference.Root("notify", media));
     }
 
+    // Hard and soft links: MakeLink results on fresh media, then lock, open,
+    // examine, ReadLink, list and delete on links made by SmartFilesystem 1.279.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalLinks(string media)
+    {
+        var (_, created) = await CompareWithOriginalSfs("links-create", media, "LinkProbe", null, ["Create"], _ => true, 8);
+        var (_, used) = await CompareWithOriginalSfs("links", media, "LinkProbe", "Create",
+            ["Inspect", "DeleteOriginal", "DeleteLink", "DirLink"], phase => phase != "Inspect", 28);
+        var mismatches = created.Concat(used).ToList();
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279: " + string.Join(", ", mismatches) +
+            "; see " + SfsReference.Root("links", media));
+    }
+
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]
     public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)

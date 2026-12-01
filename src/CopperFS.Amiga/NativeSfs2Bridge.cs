@@ -262,7 +262,8 @@ internal static class NativeSfs2Bridge
         ref AmigaSmartFileSystemWriteCore.Request request, uint operation, uint argument)
     {
         var r = new AmigaSmartFileSystem2WriteCore.Request { Node = request.Node, Directory = request.Directory,
-            Position = operation == 8 ? request.Length : request.Position, Name = request.Name, Buffer = request.Buffer, Length = request.Length };
+            Position = operation == 8 ? request.Length : request.Position, Name = request.Name, Buffer = request.Buffer, Length = request.Length,
+            LinkTarget = request.LinkTarget, LinkLength = request.LinkLength };
         var kind = operation switch
         {
             2 => argument != 0 ? AmigaSmartFileSystem2WriteCore.TrstOperation.CreateDirectory : AmigaSmartFileSystem2WriteCore.TrstOperation.CreateFile,

@@ -308,7 +308,9 @@ public static partial class AmigaSmartFileSystemCore
                 blockCount, blockBytes, metadata, out recordOffset);
             var at = recordOffset;
             if (view.IsNull) { error = DOS.Error.DiskNotValidated; return 0; }
-            if ((p.ReadUInt8(view, at + 24) & 128) == 0) { error = DOS.Error.ObjectWrongType; return 0; }
+            // dos.library follows a soft link through ACTION_READ_LINK.
+            var bits = p.ReadUInt8(view, at + 24);
+            if ((bits & 128) == 0) { error = (bits & 64) != 0 ? DOS.Error.IsSoftLink : DOS.Error.ObjectWrongType; return 0; }
             var next = p.ReadUInt32(view, at + 16);
             var matched = 0u;
             var hashTable = p.ReadUInt32(view, at + 12);

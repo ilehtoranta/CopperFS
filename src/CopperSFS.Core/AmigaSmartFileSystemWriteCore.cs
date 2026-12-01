@@ -57,7 +57,12 @@ public static partial class AmigaSmartFileSystemWriteCore
     {
         public uint Directory, Node, Position, Length;
         public APTR Name, Buffer;
+        /// <summary>Create a soft link to this C string (LinkLength bytes) instead of a file.</summary>
+        public APTR LinkTarget;
+        public uint LinkLength;
     }
+
+    internal const uint SoftLinkId = 0x534C4E4B; // SLNK
 
     private static bool Fail(ref Work w, DOS.Error error) { w.Error = error; return false; }
 
@@ -1022,7 +1027,7 @@ public static partial class AmigaSmartFileSystemWriteCore
 
     private static bool InsertObject<T>(ref T p, ref Work w, ref Request r, bool directory, uint node,
         APTR preserved, int preservedAt, APTR comment, uint commentLength,
-        out uint container, out uint hashTable, out int recordAt, bool recycledName = false)
+        out uint container, out uint hashTable, out int recordAt, bool recycledName = false, uint linkBlock = 0)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         container = hashTable = 0; recordAt = 0;
@@ -1082,7 +1087,9 @@ public static partial class AmigaSmartFileSystemWriteCore
             p.Copy(APTR.FromPointer(preserved.Raw + (uint)preservedAt), APTR.FromPointer(image.Raw + (uint)at), 25);
         else { p.WriteUInt32(image, at + 8, 15); if (w.StampTime) p.WriteUInt32(image, at + 20, w.Now); }
         p.WriteUInt32(image, at + 4, node);
-        if (preserved.IsNull) p.WriteUInt8(image, at + 24, directory ? (byte)128 : (byte)0);
+        if (preserved.IsNull) p.WriteUInt8(image, at + 24, directory ? (byte)128 : linkBlock != 0 ? (byte)64 : (byte)0);
+        // A soft link keeps its target in an SLNK admin block; its size is 0.
+        if (linkBlock != 0) p.WriteUInt32(image, at + 12, linkBlock);
         var nameTarget = APTR.FromPointer(image.Raw + (uint)at + 25);
         if (recycledName) CopyRecycledName(ref p, preserved, preservedAt + 25, nameTarget, r.Length, r.Position);
         else p.Copy(r.Name, nameTarget, r.Length);
@@ -1098,6 +1105,8 @@ public static partial class AmigaSmartFileSystemWriteCore
     private static bool CreateOperation<T>(ref T p, ref Work w, ref Request r, bool directory, bool prepared = false)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
+        if (r.LinkLength != 0 && (directory || r.LinkLength > p.BlockBytes - 25 || !p.IsMapped(r.LinkTarget, r.LinkLength)))
+            return Fail(ref w, directory || r.LinkLength <= p.BlockBytes - 25 ? DOS.Error.BadNumber : DOS.Error.LineTooLong);
         if ((!prepared && !Prepare(ref p, ref w)) || !Parent(ref p, ref w, ref r)) return false;
         if (r.Directory == RecycledNode)
         {
@@ -1116,8 +1125,20 @@ public static partial class AmigaSmartFileSystemWriteCore
             if (w.Error != DOS.Error.None || !GrowNodeRoot(ref p, ref w) ||
                 !FindFreeNode(ref p, ref w, out node, out leaf, out slot)) return false;
         }
+        var linkBlock = 0u;
+        if (r.LinkLength != 0 && !directory)
+        {
+            // SmartFilesystem 1.279 layout: header, parent node at 12, next and
+            // previous at 16 and 20, then the NUL-terminated target text at 24.
+            linkBlock = AllocateAdmin(ref p, ref w);
+            if (linkBlock == 0) return false;
+            p.Clear(w.Data, w.BlockBytes);
+            p.WriteUInt32(w.Data, 0, SoftLinkId); p.WriteUInt32(w.Data, 8, linkBlock); p.WriteUInt32(w.Data, 12, node);
+            p.Copy(r.LinkTarget, APTR.FromPointer(w.Data.Raw + 24), r.LinkLength);
+            if (!Put(ref p, ref w, linkBlock, w.Data)) return false;
+        }
         if (!InsertObject(ref p, ref w, ref r, directory, node, APTR.Null, 0, APTR.Null, 0,
-            out var container, out var hashTable, out var recordAt)) return false;
+            out var container, out var hashTable, out var recordAt, linkBlock: linkBlock)) return false;
         var hash = Hash(ref p, ref w, r.Name, r.Length);
         var oldHead = 0u;
         var hashOffset = 0;
@@ -1791,7 +1812,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         while (at + 25 + nameLength < w.BlockBytes && p.ReadUInt8(source, at + 25 + (int)nameLength) != 0)
             nameLength++;
         // Recycling will hash the preserved name once in RenameOperation.
-        var hash = permanent || (bits & 128) != 0 || !w.Recycling || parent == RecycledNode
+        var hash = permanent || (bits & (128 | 64)) != 0 || !w.Recycling || parent == RecycledNode
             ? Hash(ref p, ref w, APTR.FromPointer(source.Raw + (uint)at + 25), nameLength) : (ushort)0;
         if ((bits & 128) != 0)
         {
@@ -1804,7 +1825,7 @@ public static partial class AmigaSmartFileSystemWriteCore
             }
             if (block != 0) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
-        else if ((bits & 64) != 0) return Fail(ref w, DOS.Error.ObjectWrongType);
+        else if ((bits & 64) != 0) { } // Soft links are deleted outright, never recycled.
         else
         {
             if (w.Recycling && !permanent && parent != RecycledNode) return RecycleFile(ref p, ref w, node, source, at, nameLength);
@@ -1829,6 +1850,7 @@ public static partial class AmigaSmartFileSystemWriteCore
             }
             if (directoryHash != 0 && !FreeAdmin(ref p, ref w, directoryHash)) return false;
         }
+        else if ((bits & 64) != 0) { if (first != 0 && !FreeAdmin(ref p, ref w, first)) return false; }
         else if (!FreeFile(ref p, ref w, first)) return false;
         if (!RemoveHash(ref p, ref w, parent, node, hash) ||
             !NodeSlot(ref p, ref w, node, w.Data, out var leafBlock, out var nodeSlot)) return false;

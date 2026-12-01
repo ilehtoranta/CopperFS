@@ -1907,7 +1907,7 @@ public static partial class NativeAmigaFileSystem
         { error = DOS.Error.InvalidLock; return 0; }
         if (p.WriteProtected()) { error = DOS.Error.DiskWriteProtected; return 0; }
         var found = NativeSfsExtension.ResolveInformation(state, name.Directory, name.Name, name.Length,
-            out var size, out var directory, out _, out error);
+            out var size, out var directory, out _, out error, followLinks: true);
         var changed = found == 0 || action == DosPacketAction.FindOutput;
         if (found == 0)
         {
@@ -2127,6 +2127,29 @@ public static partial class NativeAmigaFileSystem
         NativeFileSystemNotifications.Changed(state, r.Header);
         return -1;
     }
+
+#if !COPPERSTART_FFS_ONLY
+    // ACTION_MAKE_LINK on SFS: SmartFilesystem 1.279 makes soft links only;
+    // a hard link request is refused with ERROR_ACTION_NOT_KNOWN as it is there.
+    private static int SmartMakeLinkPacket(APTR state, APTR packet, out DOS.Error error)
+    {
+        var p = new NativeFileSystemPlatform(state); InitializeSmartWriteWork(state, out var w); var name = new AmigaFfsWriteCore.Request();
+        error = DOS.Error.None;
+        if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset) == 0) { error = DOS.Error.ActionNotKnown; return 0; }
+        if (!PacketName(state, APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument1Offset),
+            APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset), ref name)) { error = DOS.Error.InvalidLock; return 0; }
+        if (p.WriteProtected()) { error = DOS.Error.DiskWriteProtected; return 0; }
+        var target = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset));
+        uint length = 0;
+        while (length < 256 && p.IsMapped(APTR.FromPointer(target.Raw + length), 1) && APTR.ReadUInt8(target, (int)length) != 0) length++;
+        if (length == 0 || length == 256) { error = DOS.Error.BadNumber; return 0; }
+        var request = new AmigaSmartFileSystemWriteCore.Request
+        { Directory = name.Directory, Name = name.Name, Length = name.Length, LinkTarget = target, LinkLength = length };
+        if (!NativeSfsExtension.Create(state, ref w, ref request, false)) { error = w.Error; return 0; }
+        NativeFileSystemNotifications.Changed(state, request.Node);
+        return -1;
+    }
+#endif
 
     // Packets that update the root themselves publish any open group first.
     private static bool FinishOpenGroup(APTR state, out DOS.Error error)
@@ -3216,10 +3239,10 @@ public static partial class NativeAmigaFileSystem
 #endif
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
                         found = NativeSfsExtension.ResolveFileInformation(state, directory, APTR.FromPointer(name.Raw + 1), length,
-                            out foundSize, out foundDirectory, out _, out firstExtent, out error);
+                            out foundSize, out foundDirectory, out _, out firstExtent, out error, followLinks: true);
 #else
                         found = NativeSfsExtension.ResolveInformation(state, directory, APTR.FromPointer(name.Raw + 1), length,
-                            out foundSize, out foundDirectory, out _, out error);
+                            out foundSize, out foundDirectory, out _, out error, followLinks: true);
 #endif
                     if (found == 0) break;
                     if (input && foundDirectory)
@@ -3508,7 +3531,11 @@ public static partial class NativeAmigaFileSystem
                 break;
 #else
             case DosPacketAction.MakeLink:
+#if !COPPERSTART_FFS_ONLY
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { result = SmartMakeLinkPacket(state, packet, out error); break; }
+#else
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
+#endif
                 result = MakeLinkPacket(state, packet, out error);
                 break;
             case DosPacketAction.RenameDisk:
@@ -3543,7 +3570,18 @@ public static partial class NativeAmigaFileSystem
             case DosPacketAction.ReadLink:
                 // dos.library sends this after a lookup reports ERROR_IS_SOFT_LINK.
                 // A zero lock names the volume root.
+#if !COPPERSTART_FFS_ONLY
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state)))
+                {
+                    if (a != 0 && key == 0) { result = -1; error = DOS.Error.InvalidLock; break; }
+                    result = AmigaSmartFileSystemReadOnlyCore.ReadLink(ref p, a == 0 ? AmigaSmartFileSystemCore.RootNode : key,
+                        APTR.FromPointer(b), APTR.FromPointer(c), unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset)),
+                        metadata, data, out error);
+                    break;
+                }
+#else
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
+#endif
                 if (a != 0 && key == 0) { result = -1; error = DOS.Error.InvalidLock; break; }
                 result = AmigaFfsReadLinkCore.Read(ref p, a == 0 ? RootKey(state) : key, APTR.FromPointer(b), APTR.FromPointer(c),
                     unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset)),

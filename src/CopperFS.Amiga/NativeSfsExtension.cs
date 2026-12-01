@@ -452,12 +452,12 @@ public static partial class NativeSfsExtension
 #endif
     }
     public static uint ResolveInformation(APTR state, uint directory, APTR name, uint length,
-        out ulong size, out bool isDirectory, out uint parent, out DOS.Error error)
+        out ulong size, out bool isDirectory, out uint parent, out DOS.Error error, bool followLinks = false)
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
-        => ResolveFileInformation(state, directory, name, length, out size, out isDirectory, out parent, out _, out error);
+        => ResolveFileInformation(state, directory, name, length, out size, out isDirectory, out parent, out _, out error, followLinks);
 
     internal static uint ResolveFileInformation(APTR state, uint directory, APTR name, uint length,
-        out ulong size, out bool isDirectory, out uint parent, out uint firstExtent, out DOS.Error error)
+        out ulong size, out bool isDirectory, out uint parent, out uint firstExtent, out DOS.Error error, bool followLinks = false)
 #endif
     {
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
@@ -467,12 +467,17 @@ public static partial class NativeSfsExtension
         var p = new NativeFileSystemPlatform(state);
 #if COPPERSTART_NATIVE_SFS2
         if (NativeSfs2Bridge.IsSfs2(state))
-            return AmigaSmartFileSystemReadOnlyCore.ResolveInformation(ref p, directory, name, length,
-                NativeAmigaFileSystem.Metadata(state), out size, out isDirectory, out parent, out error);
+            return followLinks
+                ? AmigaSmartFileSystemReadOnlyCore.ResolveFollowable(ref p, directory, name, length,
+                    NativeAmigaFileSystem.Metadata(state), default, out size, out isDirectory, out parent, out _, out error)
+                : AmigaSmartFileSystemReadOnlyCore.ResolveInformation(ref p, directory, name, length,
+                    NativeAmigaFileSystem.Metadata(state), out size, out isDirectory, out parent, out error);
 #endif
         var node = AmigaSmartFileSystemCore.Resolve(ref p, directory, name, length,
             NativeAmigaFileSystem.Metadata(state), out error, out var record, out var at);
         size = parent = 0; isDirectory = false;
+        if (node != 0 && followLinks && (p.ReadUInt8(record, at + 24) & 64) != 0)
+        { error = DOS.Error.IsSoftLink; return 0; }
         if (node != 0)
         {
             isDirectory = (p.ReadUInt8(record, at + 24) & 128) != 0;
