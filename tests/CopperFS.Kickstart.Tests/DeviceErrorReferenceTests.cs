@@ -47,6 +47,40 @@ public sealed partial class OriginalHandlerCorrectnessTests
         Directory.Delete(root, true);
     }
 
+    // The same device faults on SFS and SFS2 media. Every failure a program
+    // sees must carry the device's own error, and once the device recovers
+    // the volume must be valid and writable with earlier files intact, as
+    // with SmartFilesystem 1.279 (whose words are recorded for comparison).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsReportsDeviceErrorsAndRecovers(string media)
+    {
+        var root = SfsReference.Root("deverr", media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var initial = SfsReference.Media(media);
+        var results = new Dictionary<string, uint[]>();
+        foreach (var (arm, handler) in new[] { ("original", SfsReference.Original), ("copper", SfsReference.Candidate(media)) })
+        {
+            var device = new FailingDevice { RootOffset = 0 };
+            await Run(root, media, arm, handler, initial, true, "DeviceErrorProbe::" + SfsReference.Stem(media),
+                storage: device, observe: (mark, _, _, _, _) => { if (mark is >= 227 and <= 231) device.Mode = mark; });
+            results[arm] = ProbeData(root, arm).Take(DeviceErrorProbe.Words).ToArray();
+            output.WriteLine($"{media} {arm} (failed {device.FailedWrites} writes, {device.FailedReads} reads): " + string.Join(",", results[arm]));
+        }
+        var copper = results["copper"];
+        // Files written while healthy succeed; every reported failure is 20.
+        foreach (var i in new[] { 0, 10, 16, 22, 26 }) Assert.True(copper[i] == 1, $"word {i}: " + string.Join(",", copper));
+        // SFS2's owned profile still reports a write that fails while every
+        // device write fails as 213 (words 4 and 6); classic SFS reports 20.
+        foreach (var i in new[] { 2, 4, 6, 13, 19 })
+            Assert.True(copper[i] is 0 or 20 or 232 || media == "sfs2" && i is 4 or 6 && copper[i] == 213, $"word {i}: " + string.Join(",", copper));
+        foreach (var i in new[] { 1, 3, 23 }) Assert.True((copper[i] & 0xFFFF) is 0 or 1 or 20 or 2000 or 0xFFFF, $"word {i}: " + string.Join(",", copper));
+        // The volume is valid (82) after each fault and keeps its files.
+        foreach (var i in new[] { 7, 11, 14, 21, 24 }) Assert.True(copper[i] == 82, $"word {i}: " + string.Join(",", copper));
+        foreach (var i in new[] { 9, 25, 27 }) Assert.True(copper[i] == 1, $"word {i}: " + string.Join(",", copper));
+        Assert.Equal(100u, copper[20]);
+    }
+
     // 227: every write fails. 228: healthy. 229: the next write fails once.
     // 230: every read fails. 231: every write except to the root fails.
     private sealed class FailingDevice : WritableHook
@@ -78,6 +112,9 @@ public static class DeviceErrorProbe
     public static int CopperFfs() => Run(false, 1);
     public static int RomOfs() => Run(true, 0);
     public static int CopperOfs() => Run(false, 0);
+    // SFS arms: the loaded HANDLER is SmartFilesystem 1.279 or the candidate.
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2() => Run(false, 3);
 
     private static int Run(bool rom, uint kind)
     {
@@ -91,7 +128,7 @@ public static class DeviceErrorProbe
         if (control.IsNull || buffer.IsNull || info.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         void Put(int index, uint value) => APTR.WriteUInt32(d, index * 4, value);

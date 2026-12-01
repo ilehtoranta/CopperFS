@@ -63,9 +63,10 @@ public static partial class NativeAmigaFileSystem
     internal const uint FfsIndexBytes = 256 * 1024;
 #endif
 #else
-    // A DateStamp the handler fills before each SFS mutation.
-    internal const int SmartNowOffset = (int)BaseStateBytes;
-    private const uint MountStateBytes = BaseStateBytes + 12;
+    // A DateStamp the handler fills before each SFS mutation, and the
+    // device's io_Error from this packet's failed transfer.
+    internal const int SmartNowOffset = (int)BaseStateBytes, SmartDeviceError = SmartNowOffset + 12;
+    private const uint MountStateBytes = BaseStateBytes + 16;
 #endif
 #if COPPERFS_AUTOTRIM
 #if COPPERFS_FFS_HANDLER
@@ -1156,6 +1157,16 @@ public static partial class NativeAmigaFileSystem
             if (packet.IsNull) continue;
             var replyPort = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.PortOffset));
             Dispatch(state, packet);
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+            // Report the device's own error rather than "not validated".
+            // The error stays until a packet completes without failing on the
+            // volume state, so a failed timer commit is reported by the next
+            // packets that cannot proceed because of it.
+            var deviceError = APTR.ReadUInt32(state, SmartDeviceError);
+            if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) != (uint)DOS.Error.DiskNotValidated)
+                APTR.WriteUInt32(state, SmartDeviceError, 0);
+            else if (deviceError != 0) APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, deviceError);
+#endif
 #if COPPERFS_AUTOTRIM
             if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) == (uint)DOS.Error.DiskNotValidated)
                 NativeAutomaticTrim.Suspend(state);
@@ -4138,6 +4149,8 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
 #endif
     }
 
+    private const byte IoErrorNoCommand = unchecked((byte)-3); // IOERR_NOCMD
+
     public bool Transfer(ushort command, ulong byteOffset, uint bytes, APTR buffer)
     {
         var request = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.RequestOffset));
@@ -4148,6 +4161,8 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
         global::Amiga.Exec.DoIO(request);
         if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
+        // A device without CMD_UPDATE writes through: nothing to flush.
+        if (command == 4 && APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == IoErrorNoCommand) return true;
 #if COPPERFS_FFS_HANDLER
         // Retry a failed write once, as Kickstart FFS rewrites a buffer whose
         // write failed; a transient device error then goes unnoticed.
@@ -4160,6 +4175,19 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         RecordDeviceError(request);
         if (command is 2 or 3 or 24 or 25) FailFfsBlockIo();
         else ForgetFfsIndex();
+#elif COPPERSTART_SFS_STANDALONE
+        // As Kickstart FFS and SmartFilesystem do, rewrite a failed write once
+        // so a transient device error goes unnoticed, and report the device's
+        // own io_Error (a short transfer counts as 20) if it persists.
+        if (command is 3 or 25)
+        {
+            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
+            global::Amiga.Exec.DoIO(request);
+            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
+        }
+        uint deviceError = APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset);
+        if (deviceError == 0 || deviceError > 127) deviceError = 20;
+        APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartDeviceError, deviceError);
 #endif
 #if COPPERFS_AUTOTRIM
         NativeAutomaticTrim.TransportFailed(state);
@@ -4492,7 +4520,10 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         var request = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.RequestOffset));
         APTR.WriteUInt16(request, NativeExecFieldCodec.IoCommandOffset, 15);
         global::Amiga.Exec.DoIO(request);
-        return APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) != 0 || APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) != 0;
+        var protectError = APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset);
+        // A device that does not know TD_PROTSTATUS cannot report protection.
+        if (protectError == IoErrorNoCommand) return false;
+        return protectError != 0 || APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) != 0;
 #endif
     }
 #if COPPERSTART_NATIVE_SFS_WRITES && !COPPERSTART_FFS_ONLY
