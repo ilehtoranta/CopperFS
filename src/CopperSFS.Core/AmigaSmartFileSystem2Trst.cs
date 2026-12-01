@@ -334,8 +334,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
             // though the native platform can elide an already-clean flush.
             // Together with the home and clean barriers below all four stages
             // remain ordered. No additional staging or persistent state.
-            if (!p.Flush() || !TrstWriteImage(ref p, marker, w.Journal) || !p.Flush())
-                return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (!p.Flush() || !TrstWriteImage(ref p, marker, w.Journal)) return Fail(ref w, DOS.Error.DiskNotValidated);
+            w.Published = true;
+            if (!p.Flush()) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
         else
         {
@@ -343,7 +344,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.Clear(w.Meta, p.BlockBytes);
             p.WriteUInt32(w.Meta, 0, TransactionFailed); p.WriteUInt32(w.Meta, 8, marker);
             p.WriteUInt32(w.Meta, 12, stream.First); Seal(ref p, w.Meta);
-            if (!TrstWriteImage(ref p, marker, w.Meta) || !p.Flush()) return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (!TrstWriteImage(ref p, marker, w.Meta)) return Fail(ref w, DOS.Error.DiskNotValidated);
+            w.Published = true;
+            if (!p.Flush()) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
         // These owned final images are exactly what the durable journal encodes.
         // Apply them directly on a healthy commit; interrupted mounts still use

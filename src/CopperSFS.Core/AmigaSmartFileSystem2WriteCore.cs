@@ -37,6 +37,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
         internal APTR GroupBase;
         internal uint FreedFirst, FreedCount;
         internal bool TrackFrees;
+        // Set by CommitTrst once its log is published on the device.
+        internal bool Published;
     }
 
     public struct Request
