@@ -528,7 +528,8 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
                 next = p.ReadUInt32(record, at + 16);
             }
             var end = start; while (end < length && p.ReadUInt8(name, (int)end) != '/') end++;
-            if (end - start > 107) { error = DOS.Error.InvalidComponentName; return 0; }
+            // Longer components match their first 107 characters, as stored by 1.279.
+            var compare = end - start > AmigaSmartFileSystemCore.MaxNameLength ? AmigaSmartFileSystemCore.MaxNameLength : end - start;
             var matched = 0u; uint previous = 0;
             for (var visited = 0u; next != 0 && visited < p.BlockCount; visited++)
             {
@@ -541,7 +542,7 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
                 for (var pos = 24; pos + nameOffset + 2 <= bytes && p.ReadUInt8(metadata, pos + nameOffset) != 0;)
                 {
                     var storedName = pos + nameOffset;
-                    if (!MatchRecord(ref p, name, (int)start, end - start, metadata, pos, storedName, stringsEnd,
+                    if (!MatchRecord(ref p, name, (int)start, compare, metadata, pos, storedName, stringsEnd,
                         v.CaseSensitive, out var equal, out var following)) goto corrupt;
                     if (equal)
                     {

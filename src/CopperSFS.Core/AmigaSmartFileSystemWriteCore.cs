@@ -832,7 +832,9 @@ public static partial class AmigaSmartFileSystemWriteCore
             }
             r.Name = APTR.FromPointer(r.Name.Raw + segment); r.Length -= segment;
         }
-        if (r.Length == 0 || r.Length > 100) return Fail(ref w, DOS.Error.InvalidComponentName);
+        if (r.Length == 0) return Fail(ref w, DOS.Error.InvalidComponentName);
+        // SmartFilesystem 1.279 stores the first 107 characters of a longer name.
+        if (r.Length > AmigaSmartFileSystemCore.MaxNameLength) r.Length = AmigaSmartFileSystemCore.MaxNameLength;
         for (var i = 0u; i < r.Length; i++)
         {
             var value = p.ReadUInt8(r.Name, (int)i);

@@ -99,6 +99,19 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "SmartFilesystem 1.279 notified a watch CopperSFS did not; see " + SfsReference.Root("notify", media));
     }
 
+    // Name-length limits: which lengths can be created, and whether names the
+    // original created can be locked and deleted (SfsLimitProbe).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalNameLimits(string media)
+    {
+        var (_, created) = await CompareWithOriginalSfs("limits-create", media, "SfsLimitProbe", null, ["Create"], _ => true, 12);
+        var (_, used) = await CompareWithOriginalSfs("limits", media, "SfsLimitProbe", "Create", ["Use"], _ => true, 12);
+        var mismatches = created.Concat(used).ToList();
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279: " + string.Join(", ", mismatches) +
+            "; see " + SfsReference.Root("limits", media));
+    }
+
     // ACTION_SET_DATE with the DateStamp in chip and fast memory (DateProbe).
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]

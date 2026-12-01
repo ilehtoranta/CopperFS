@@ -71,7 +71,7 @@ public static partial class AmigaSmartFileSystemCore
     private static APTR RootView<T>(ref T p, APTR scratch, uint blockCount, uint blockBytes)
         where T : struct, IAmigaFileSystemPlatform
     {
-        if (blockCount < 4 || blockBytes < 512) return APTR.Null;
+        if (blockCount < 4 || blockBytes < 512 || blockBytes > AmigaSmartFileSystemFormatCore.MaxBlockBytes) return APTR.Null;
         var buffer = View(ref p, 0, RootId, scratch, blockCount);
         var first = buffer.IsNotNull && p.ReadUInt16(buffer, 12) == 3 &&
             p.ReadUInt32(buffer, 48) == blockCount && p.ReadUInt32(buffer, 52) == blockBytes;
@@ -238,6 +238,9 @@ public static partial class AmigaSmartFileSystemCore
         return APTR.Null;
     }
 
+    /// <summary>Longest object name SmartFilesystem 1.279 stores (SFS and SFS2).</summary>
+    public const uint MaxNameLength = 107;
+
     public static bool Describe<T>(ref T p, uint node, APTR metadata, out uint size, out bool directory,
         out uint parent) where T : struct, IAmigaFileSystemPlatform
     {
@@ -303,7 +306,9 @@ public static partial class AmigaSmartFileSystemCore
             }
             var end = start;
             while (end < length && p.ReadUInt8(name, (int)end) != '/') end++;
-            if (end - start > 100) { error = DOS.Error.InvalidComponentName; return 0; }
+            // SmartFilesystem 1.279 keeps the first MaxNameLength characters of
+            // a longer component, both when it creates and when it looks up.
+            var compare = end - start > MaxNameLength ? start + MaxNameLength : end;
             view = record.IsNotNull ? record : ObjectViewFromRoots(ref p, directory, rootContainer, nodeRoot,
                 blockCount, blockBytes, metadata, out recordOffset);
             var at = recordOffset;
@@ -316,7 +321,7 @@ public static partial class AmigaSmartFileSystemCore
             var hashTable = p.ReadUInt32(view, at + 12);
             if (hashTable != 0)
             {
-                matched = ResolveHashed(ref p, directory, nodeRoot, hashTable, name, start, end - start,
+                matched = ResolveHashed(ref p, directory, nodeRoot, hashTable, name, start, compare - start,
                     caseSensitive, blockCount, blockBytes, metadata, out error, out record, out recordOffset);
                 if (matched == 0) return 0;
                 directory = matched; start = end < length ? end + 1 : end;
@@ -338,13 +343,13 @@ public static partial class AmigaSmartFileSystemCore
                     if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following))
                     { error = DOS.Error.DiskNotValidated; return 0; }
                     var count = following - pos;
-                    var same = count >= 27 && following <= blockBytes && pos + 25 + end - start < blockBytes;
-                    for (var i = 0u; same && i < end - start; i++)
+                    var same = count >= 27 && following <= blockBytes && pos + 25 + compare - start < blockBytes;
+                    for (var i = 0u; same && i < compare - start; i++)
                     {
                         var a = p.ReadUInt8(name, (int)(start + i)); var b = p.ReadUInt8(view, pos + 25 + (int)i);
                         same = a == b || (!caseSensitive && Upper(a) == Upper(b));
                     }
-                    if (same && p.ReadUInt8(view, pos + 25 + (int)(end - start)) == 0)
+                    if (same && p.ReadUInt8(view, pos + 25 + (int)(compare - start)) == 0)
                     { matched = p.ReadUInt32(view, pos + 4); record = view; recordOffset = pos; break; }
                     pos = following;
                 }

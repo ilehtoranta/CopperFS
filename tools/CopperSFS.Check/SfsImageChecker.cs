@@ -40,7 +40,7 @@ public sealed class SfsImageChecker
     private SfsImageChecker(Stream input, int bytes, uint reserved)
     {
         Require(input.CanRead && input.CanSeek, "A readable, seekable partition image is required.");
-        Require(bytes >= 512 && bytes <= 65536 && (bytes & (bytes - 1)) == 0, "Invalid block size.");
+        Require(bytes >= 512 && bytes <= 32768 && (bytes & (bytes - 1)) == 0, "Invalid block size (SFS uses 512..32768).");
         Require(input.Length % bytes == 0 && input.Length / bytes is >= 4 and <= uint.MaxValue,
             "Image length must be a whole number of blocks, between 4 and 2^32-1 blocks.");
         this.input = input; this.bytes = bytes; this.reserved = reserved;
@@ -261,7 +261,7 @@ public sealed class SfsImageChecker
             if (node == 0) break;
             var nameAt = offset + 25 + extra;
             var endName = Array.IndexOf(data, (byte)0, nameAt, limit - nameAt);
-            Require(endName > nameAt && endName - nameAt <= (sfs2 ? 107 : 100), "Invalid object name.");
+            Require(endName > nameAt && endName - nameAt <= 107, "Invalid object name.");
             var endComment = Array.IndexOf(data, (byte)0, endName + 1, limit - endName - 1);
             Require(endComment >= 0 && endComment - endName - 1 <= 79, "Invalid object comment.");
             var name = Encoding.Latin1.GetString(data, nameAt, endName - nameAt);
