@@ -13,7 +13,7 @@ public static partial class NativeAmigaFileSystem
         var type = APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset);
         var flags = type == 0x53465300 ? 64u : 0u;
         error = DOS.Error.InvalidComponentName;
-        if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.TypeOffset) == 0xF00067)
+        if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.TypeOffset) == (uint)SfsTaggedFormat)
         {
             type = 0x53465300; flags = 64;
             var tags = APTR.FromPointer(token);
