@@ -99,6 +99,16 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "SmartFilesystem 1.279 notified a watch CopperSFS did not; see " + SfsReference.Root("notify", media));
     }
 
+    // Lock and open-mode conflicts (LockProbe): MODE_READWRITE sharing, DupLock
+    // and ParentDir of exclusive locks, renaming locked objects, CreateDir's lock.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalLockRules(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("locks", media, "LockProbe", "Setup", [""], _ => true, 37);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("locks", media));
+    }
+
     // Hard and soft links: MakeLink results on fresh media, then lock, open,
     // examine, ReadLink, list and delete on links made by SmartFilesystem 1.279.
     [SfsReferenceTheory]

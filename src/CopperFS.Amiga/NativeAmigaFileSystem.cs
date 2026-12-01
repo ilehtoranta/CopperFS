@@ -1919,7 +1919,9 @@ public static partial class NativeAmigaFileSystem
         }
         else
         {
-            if (InUse(state, found, true)) { error = DOS.Error.ObjectInUse; return 0; }
+            // SmartFilesystem 1.279 shares MODE_READWRITE with other opens and
+            // shared locks; MODE_NEWFILE needs the file unused.
+            if (InUse(state, found, action != DosPacketAction.FindUpdate)) { error = DOS.Error.ObjectInUse; return 0; }
             if (directory) { error = DOS.Error.ObjectWrongType; return 0; }
             if (action == DosPacketAction.FindOutput)
             {
@@ -1930,7 +1932,7 @@ public static partial class NativeAmigaFileSystem
                 size = 0;
             }
         }
-        var obj = NewObject(state, found, size, true, 1);
+        var obj = NewObject(state, found, size, true, action == DosPacketAction.FindUpdate ? 0 : 1);
         if (obj.IsNull) { error = DOS.Error.NoFreeStore; return 0; }
         APTR.WriteUInt32(handle, NativeDosFileHandleFieldCodec.PortOffset, APTR.ReadUInt32(state, NativeFileSystemStateCodec.PortOffset)); APTR.WriteUInt32(handle, NativeDosFileHandleFieldCodec.Argument1Offset, obj.Raw);
         if (changed) p.WriteUInt32(obj, 40, 1);
@@ -1948,7 +1950,8 @@ public static partial class NativeAmigaFileSystem
             var request = new AmigaSmartFileSystemWriteCore.Request
             { Directory = name.Directory, Name = name.Name, Length = name.Length };
             if (!NativeSfsExtension.Create(state, ref w, ref request, true)) { error = w.Error; return 0; }
-            var obj = NewObject(state, request.Node, 0, false, -2);
+            // CreateDir returns an exclusive lock, as in SmartFilesystem 1.279.
+            var obj = NewObject(state, request.Node, 0, false, -1);
             if (obj.IsNull) { error = DOS.Error.NoFreeStore; return 0; }
             NativeFileSystemNotifications.Changed(state, request.Node);
             return unchecked((int)((obj.Raw + 20) >> 2));
@@ -1956,7 +1959,9 @@ public static partial class NativeAmigaFileSystem
         var found = NativeSfsExtension.ResolveInformation(state, name.Directory, name.Name, name.Length,
             out _, out _, out var oldParent, out error);
         if (found == 0) return 0;
-        if (InUse(state, found, true)) { error = DOS.Error.ObjectInUse; return 0; }
+        // SmartFilesystem 1.279 renames locked and open objects, even under an
+        // exclusive lock; delete needs the object unused.
+        if (action != DosPacketAction.RenameObject && InUse(state, found, true)) { error = DOS.Error.ObjectInUse; return 0; }
         bool success;
         if (action == DosPacketAction.RenameObject)
         {
