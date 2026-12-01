@@ -99,6 +99,15 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "SmartFilesystem 1.279 notified a watch CopperSFS did not; see " + SfsReference.Root("notify", media));
     }
 
+    // ACTION_SET_DATE with the DateStamp in chip and fast memory (DateProbe).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalSetDate(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("setdate", media, "DateProbe", "Setup", [""], _ => true, 21);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("setdate", media));
+    }
+
     // Lock and open-mode conflicts (LockProbe): MODE_READWRITE sharing, DupLock
     // and ParentDir of exclusive locks, renaming locked objects, CreateDir's lock.
     [SfsReferenceTheory]

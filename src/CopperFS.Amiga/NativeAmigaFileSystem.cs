@@ -2470,16 +2470,13 @@ public static partial class NativeAmigaFileSystem
         var request = new AmigaSmartFileSystemWriteCore.Request { Node = found, Position = value };
         if (action != DosPacketAction.SetProtection)
         {
-            request.Buffer = APTR.FromPointer(value << 2);
-            // ACTION_SET_DATE is documented with a BPTR. The Kickstart 3.1
-            // guest path used by the native comparison has also delivered an
-            // already-expanded pointer; accept it when the BPTR form is not
-            // in guest memory. The date data itself is checked by the core.
-            if (action == DosPacketAction.SetDate && !p.IsMapped(request.Buffer, 12) &&
-                p.IsMapped(APTR.FromPointer(value), 12))
-                request.Buffer = APTR.FromPointer(value);
+            // ACTION_SET_DATE's dp_Arg4 is a CPTR to the DateStamp (a BPTR
+            // guess wrote other RAM as the date when the stamp was in low chip
+            // memory); ACTION_SET_COMMENT's is a BSTR.
+            request.Buffer = action == DosPacketAction.SetDate ? APTR.FromPointer(value) : APTR.FromPointer(value << 2);
             if (action == DosPacketAction.SetComment)
             {
+                if (value > 0x3FFFFFFF || !p.IsMapped(request.Buffer, 1)) { error = DOS.Error.BadNumber; return 0; }
                 request.Length = p.ReadUInt8(request.Buffer);
                 request.Buffer = APTR.FromPointer(request.Buffer.Raw + 1);
             }
