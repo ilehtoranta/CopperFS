@@ -165,7 +165,14 @@ public static partial class NativeSfsExtension
     {
 #if COPPERSTART_SFS_STANDALONE
         var p = new NativeFileSystemPlatform(state);
-        return CompleteStandalone(state, ref work, MutateNative(state, ref p, ref work, ref request, CreateOperation, directory ? 1u : 0u));
+        var original = request;
+        var success = MutateNative(state, ref p, ref work, ref request, CreateOperation, directory ? 1u : 0u);
+        while (!success && work.Error == DOS.Error.DiskFull && PurgeRecycled(state))
+        {
+            request = original; NativeAmigaFileSystem.InitializeSmartWriteWork(state, out work);
+            success = MutateNative(state, ref p, ref work, ref request, CreateOperation, directory ? 1u : 0u);
+        }
+        return CompleteStandalone(state, ref work, success);
 #else
         return Invoke(state, CreateOperation, ref work, ref request, directory ? 1u : 0u, out _);
 #endif
@@ -374,7 +381,15 @@ public static partial class NativeSfsExtension
     {
 #if COPPERSTART_SFS_STANDALONE
         var p = new NativeFileSystemPlatform(state);
+        var original = request;
         var success = WriteNative(state, ref p, ref work, ref request, out actual, append);
+        // A full volume reclaims recycled files, oldest first, as 1.279 does.
+        // A failed Write changes nothing, so it is retried from the start.
+        while (!success && work.Error == DOS.Error.DiskFull && PurgeRecycled(state))
+        {
+            request = original; NativeAmigaFileSystem.InitializeSmartWriteWork(state, out work);
+            success = WriteNative(state, ref p, ref work, ref request, out actual, append);
+        }
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartJournalCursorOffset, work.JournalCursor);
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartAllocationCursorOffset, work.AllocationCursor);
         return success;
@@ -391,12 +406,52 @@ public static partial class NativeSfsExtension
         return success;
 #endif
     }
+    // Permanently delete the oldest file in .recycled; false when there is none.
+    internal static bool PurgeRecycled(APTR state)
+    {
+#if !COPPERSTART_SFS_STANDALONE
+        return false;
+#else
+        var p = new NativeFileSystemPlatform(state);
+        var sfs2 = NativeSfs2Bridge.IsSfs2(state);
+        if (sfs2 ? !AmigaSmartFileSystemReadOnlyCore.RecyclingEnabled(ref p, NativeAmigaFileSystem.Metadata(state))
+            : !AmigaSmartFileSystemCore.RecyclingEnabled(ref p, NativeAmigaFileSystem.Metadata(state))) return false;
+        var fib = APTR.FromPointer(global::Amiga.Exec.AllocMem(FileInfoBlock.SizeInBytes,
+            global::Amiga.Exec.MemoryFlags.Public | global::Amiga.Exec.MemoryFlags.Clear));
+        if (fib.IsNull) return false;
+        const uint recycledNode = 2;
+        APTR.WriteUInt32(fib, 0, recycledNode);
+        uint oldest = 0, oldestDate = uint.MaxValue;
+        // Listing is newest first, so ties go to the later (older) entry.
+        for (var guard = 0u; guard < p.BlockCount; guard++)
+        {
+            var error = sfs2 ? NativeSfs2Bridge.Next(state, recycledNode, fib)
+                : AmigaSmartFileSystemCore.ExamineNext(ref p, recycledNode, fib, NativeAmigaFileSystem.Metadata(state), NativeAmigaFileSystem.Data(state));
+            if (error != DOS.Error.None) break;
+            var date = APTR.ReadUInt32(fib, FileInfoBlock.DateDaysOffset) * 86400 + APTR.ReadUInt32(fib, FileInfoBlock.DateMinuteOffset) * 60 +
+                APTR.ReadUInt32(fib, FileInfoBlock.DateTickOffset) / 50;
+            if (APTR.ReadUInt32(fib, 4) != 2 && date <= oldestDate) { oldest = APTR.ReadUInt32(fib, 0); oldestDate = date; }
+        }
+        global::Amiga.Exec.FreeMem(fib.Raw, FileInfoBlock.SizeInBytes);
+        if (oldest == 0) return false;
+        NativeAmigaFileSystem.InitializeSmartWriteWork(state, out var work);
+        return Remove(state, ref work, oldest);
+#endif
+    }
+
     public static bool Resize(APTR state, ref AmigaSmartFileSystemWriteCore.Work work, uint node, uint bytes)
     {
 #if COPPERSTART_SFS_STANDALONE
         var p = new NativeFileSystemPlatform(state);
         var request = new AmigaSmartFileSystemWriteCore.Request { Node = node, Length = bytes };
-        return CompleteStandalone(state, ref work, MutateNative(state, ref p, ref work, ref request, ResizeOperation, 0));
+        var success = MutateNative(state, ref p, ref work, ref request, ResizeOperation, 0);
+        while (!success && work.Error == DOS.Error.DiskFull && PurgeRecycled(state))
+        {
+            request = new AmigaSmartFileSystemWriteCore.Request { Node = node, Length = bytes };
+            NativeAmigaFileSystem.InitializeSmartWriteWork(state, out work);
+            success = MutateNative(state, ref p, ref work, ref request, ResizeOperation, 0);
+        }
+        return CompleteStandalone(state, ref work, success);
 #else
         var scratch = Scratch(state);
         APTR.WriteUInt32(scratch, Node, node);

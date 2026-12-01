@@ -858,17 +858,25 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         where T : struct, IAmigaFileSystemPlatform
     {
         used = 0;
+        var recycling = RecyclingEnabled(ref p, metadata);
         if (!Open(ref p, metadata, out var volume)) return false;
-        uint free;
+        uint free, recycled;
         if (p.Sfs2Context.IsNotNull)
         {
             var root = HeaderView(ref p, volume.Root, Objects, metadata, volume.Format);
             if (root.IsNull) return false;
-            free = p.ReadUInt32(root, (int)p.BlockBytes - 28);
+            free = p.ReadUInt32(root, (int)p.BlockBytes - 28); recycled = p.ReadUInt32(root, (int)p.BlockBytes - 36);
         }
-        else free = p.ReadUInt32(metadata, (int)p.BlockBytes - 28);
+        else { free = p.ReadUInt32(metadata, (int)p.BlockBytes - 28); recycled = p.ReadUInt32(metadata, (int)p.BlockBytes - 36); }
         var available = p.BlockCount - p.ReservedBlocks - 1;
         if (free > available) return false;
-        used = available - free; return true;
+        used = available - free;
+        // SmartFilesystem 1.279 reports space held by .recycled as free.
+        if (recycling) used = recycled < used ? used - recycled : 0;
+        return true;
     }
+
+    /// <summary>True when the volume keeps deleted files in .recycled. Uses metadata as scratch.</summary>
+    public static bool RecyclingEnabled<T>(ref T p, APTR metadata) where T : struct, IAmigaFileSystemPlatform
+        => Root(ref p, metadata, out _) && (p.ReadUInt8(metadata, 20) & 64) != 0;
 }

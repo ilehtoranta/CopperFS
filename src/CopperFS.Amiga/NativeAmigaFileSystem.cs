@@ -2827,10 +2827,15 @@ public static partial class NativeAmigaFileSystem
             var position = FilePosition(file); var node = APTR.ReadUInt32(file, 4);
 #if COPPERFS_SFS2_ORIGINAL_DATA_WRITES
             // The cleared handle tail owns the cursor without another allocation.
-            if (!NativeSfs2Bridge.WriteOriginalCached(state, node, position, buffer, bytes,
-                APTR.FromPointer(file.Raw + Sfs2FileWriteCursorOffset), out var count, out error)) return -1;
+            uint count;
+            // A full volume reclaims recycled files, oldest first, as 1.279 does.
+            while (!NativeSfs2Bridge.WriteOriginalCached(state, node, position, buffer, bytes,
+                APTR.FromPointer(file.Raw + Sfs2FileWriteCursorOffset), out count, out error))
+                if (error != DOS.Error.DiskFull || !NativeSfsExtension.PurgeRecycled(state)) return -1;
 #else
-            if (!NativeSfsExtension.WriteWide(state, node, position, buffer, bytes, out var count, out error)) return -1;
+            uint count;
+            while (!NativeSfsExtension.WriteWide(state, node, position, buffer, bytes, out count, out error))
+                if (error != DOS.Error.DiskFull || !NativeSfsExtension.PurgeRecycled(state)) return -1;
 #endif
             SetFilePosition(file, position + count);
             if (position + count > FileSize(file)) UpdateFileSizes(state, node, position + count);

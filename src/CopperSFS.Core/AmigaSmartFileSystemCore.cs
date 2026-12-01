@@ -703,6 +703,13 @@ public static partial class AmigaSmartFileSystemCore
         p.WriteUInt32(fib, ResumeNextOffset, next);
     }
 
+    /// <summary>True when the mounted classic volume keeps deleted files in .recycled.</summary>
+    public static bool RecyclingEnabled<T>(ref T p, APTR buffer) where T : struct, IAmigaFileSystemPlatform
+    {
+        var view = RootView(ref p, buffer);
+        return view.IsNotNull && (p.ReadUInt8(view, 20) & 64) != 0;
+    }
+
     public static bool CountUsed<T>(ref T p, APTR buffer, out uint used) where T : struct, IAmigaFileSystemPlatform
     {
         used = 0;
@@ -710,6 +717,7 @@ public static partial class AmigaSmartFileSystemCore
         if (view.IsNull) return false;
         var blockCount = p.BlockCount; var blockBytes = p.BlockBytes;
         var rootContainer = p.ReadUInt32(view, 104);
+        var recycling = (p.ReadUInt8(view, 20) & 64) != 0;
         if (!TransactionReadable(ref p, rootContainer, buffer, blockCount)) return false;
         view = View(ref p, rootContainer, ObjectId, buffer, blockCount);
         if (view.IsNull) return false;
@@ -717,6 +725,13 @@ public static partial class AmigaSmartFileSystemCore
         var reserved = p.ReservedBlocks + 1; // SFS keeps one root at the end.
         if (reserved > blockCount || free > blockCount - reserved) return false;
         used = blockCount - reserved - free;
+        // SmartFilesystem 1.279 reports space held by .recycled as free: it
+        // reclaims recycled files when an allocation needs their blocks.
+        if (recycling)
+        {
+            var recycled = p.ReadUInt32(view, (int)blockBytes - 36);
+            used = recycled < used ? used - recycled : 0;
+        }
         return true;
     }
 }

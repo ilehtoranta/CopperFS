@@ -99,6 +99,16 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "SmartFilesystem 1.279 notified a watch CopperSFS did not; see " + SfsReference.Root("notify", media));
     }
 
+    // Recycling on a volume SmartFilesystem 1.279 formatted (SfsRecycleProbe).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalRecycling(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("recycle", media, "SfsRecycleProbe", "Format", ["Purge", "Names"], _ => true, 20);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279: " + string.Join(", ", mismatches) +
+            "; see " + SfsReference.Root("recycle", media));
+    }
+
     // Name-length limits: which lengths can be created, and whether names the
     // original created can be locked and deleted (SfsLimitProbe).
     [SfsReferenceTheory]

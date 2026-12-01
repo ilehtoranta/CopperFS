@@ -39,6 +39,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
         internal bool TrackFrees;
         // Set by CommitTrst once its log is published on the device.
         internal bool Published;
+        // .recycled (node 2): enabled by root flag 64; counter changes for Finish.
+        internal bool Recycling, RecycleMove;
+        internal long RecycledFilesDelta, RecycledBlocksDelta;
     }
 
     public struct Request
@@ -276,6 +279,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         w.FreedCount = 0; w.TrackFrees = p.TracksFreedRanges;
         w.Error = DOS.Error.None; w.FreeDelta = 0; w.PreserveBitmap = false;
+        w.RecycledFilesDelta = w.RecycledBlocksDelta = 0;
         w.JournalActive = false; w.JournalHead = 0; w.AdminReservation = 0;
         if (p.WriteProtected()) return Fail(ref w, DOS.Error.DiskWriteProtected);
         if (p.Sfs2Context.IsNotNull)
@@ -286,6 +290,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         w.BitmapBase = p.ReadUInt32(w.Meta, 96); w.AdminContainer = p.ReadUInt32(w.Meta, 100);
         w.RootContainer = p.ReadUInt32(w.Meta, 104); w.ExtentRoot = p.ReadUInt32(w.Meta, 108);
         w.NodeRoot = p.ReadUInt32(w.Meta, 112); w.CaseSensitive = (p.ReadUInt8(w.Meta, 20) & 128) != 0;
+        w.Recycling = (p.ReadUInt8(w.Meta, 20) & 64) != 0;
         if (w.BitmapBase == 0 || w.AdminContainer == 0 || w.RootContainer == 0 ||
             w.ExtentRoot == 0 || w.NodeRoot == 0 ||
             !Read(ref p, ref w, w.RootContainer + 2, TransactionOk, w.Meta))
@@ -317,13 +322,19 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         if (w.Error != DOS.Error.None) return false;
         if (w.FreedCount != 0) { p.ObserveFreedRange(w.FreedFirst, w.FreedCount); w.FreedCount = 0; }
-        if (w.FreeDelta != 0)
+        if (w.FreeDelta != 0 || w.RecycledFilesDelta != 0 || w.RecycledBlocksDelta != 0)
         {
             if (!EditScalarMetadata(ref p, ref w, w.RootContainer, ObjectId, w.Meta, out var edit)) return false;
             var oldFree = p.ReadUInt32(edit.Image, (int)p.BlockBytes - 28);
             var updated = (long)oldFree + w.FreeDelta;
-            if (updated < 0 || updated > p.BlockCount) return RejectMetadata(ref p, ref w, ref edit);
-            Scalar32(ref p, ref edit, (int)p.BlockBytes - 28, (uint)updated);
+            // .recycled block and file counters, as SmartFilesystem 1.279 keeps them.
+            var blocks = (long)p.ReadUInt32(edit.Image, (int)p.BlockBytes - 36) + w.RecycledBlocksDelta;
+            var files = (long)p.ReadUInt32(edit.Image, (int)p.BlockBytes - 32) + w.RecycledFilesDelta;
+            if (updated < 0 || updated > p.BlockCount || blocks < 0 || blocks > p.BlockCount || files < 0 || files > uint.MaxValue)
+                return RejectMetadata(ref p, ref w, ref edit);
+            if (w.FreeDelta != 0) Scalar32(ref p, ref edit, (int)p.BlockBytes - 28, (uint)updated);
+            if (w.RecycledBlocksDelta != 0) Scalar32(ref p, ref edit, (int)p.BlockBytes - 36, (uint)blocks);
+            if (w.RecycledFilesDelta != 0) Scalar32(ref p, ref edit, (int)p.BlockBytes - 32, (uint)files);
             if (!PublishMetadata(ref p, ref w, w.RootContainer, ref edit)) return false;
         }
         if (w.RedoStaging) return true;
@@ -766,6 +777,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (r.LinkLength != 0 && (directory || r.LinkLength > p.BlockBytes - 25 || !p.IsMapped(r.LinkTarget, r.LinkLength)))
             return Fail(ref w, directory || r.LinkLength <= p.BlockBytes - 25 ? DOS.Error.BadNumber : DOS.Error.LineTooLong);
         if (!Prepare(ref p, ref w) || !Parent(ref p, ref w, ref r)) return false;
+        if (w.Recycling && r.Directory == RecycledNode) return Fail(ref w, DOS.Error.ObjectInUse);
         var existing = Sfs2Layout.Resolve(ref p, r.Directory, r.Name, r.Length, w.Meta, out var error);
         if (existing != 0) return Fail(ref w, DOS.Error.ObjectExists);
         if (error != DOS.Error.ObjectNotFound) return Fail(ref w, error);
@@ -1255,6 +1267,15 @@ public static partial class AmigaSmartFileSystem2WriteCore
         while (at + 27 + nameLength < p.BlockBytes && p.ReadUInt8(w.Meta, at + 27 + (int)nameLength) != 0)
             nameLength++;
         var hash = Hash(ref p, ref w, APTR.FromPointer(w.Meta.Raw + (uint)at + 27), nameLength);
+        if ((bits & (128 | 64)) == 0 && w.Recycling)
+        {
+            // SmartFilesystem 1.279 moves deleted files into .recycled; files
+            // deleted there are gone for good. CSUN writes have no free
+            // scratch for the generated name and delete permanently.
+            if (parent != RecycledNode && w.RedoStaging) return RecycleFile(ref p, ref w, node, at, nameLength);
+            if (parent == RecycledNode && !CountRecycled(ref p, ref w, node, -1)) return false;
+            if (!Sfs2Layout.Object(ref p, node, w.Meta, out at)) return Fail(ref w, DOS.Error.DiskNotValidated);
+        }
         if ((bits & 128) != 0)
         {
             var block = first;
@@ -1289,11 +1310,63 @@ public static partial class AmigaSmartFileSystem2WriteCore
             ExciseObject(ref p, ref w, objectContainer, at, node) && StampObject(ref p, ref w, parent) && Finish(ref p, ref w);
     }
 
+    private const uint RecycledNode = 2;
+
+    // Adjust the .recycled counters by one file of this object's size.
+    private static bool CountRecycled<T>(ref T p, ref Work w, uint node, int files)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (!Sfs2Layout.Describe(ref p, node, w.Data, out var size, out var directory, out _)) return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (directory) return true;
+        var blocks = AmigaSfsGeometryMath.DivRem(size, p.BlockBytes, out var remainder) + (remainder != 0 ? 1u : 0u);
+        w.RecycledFilesDelta += files; w.RecycledBlocksDelta += files * (long)blocks;
+        return true;
+    }
+
+    // Move a deleted file into .recycled under its name, or with a $AAA..
+    // collision suffix (stem of 96 characters), as SmartFilesystem 1.279 does.
+    // The name is built in the journal scratch, unused while staging TRST.
+    private static bool RecycleFile<T>(ref T p, ref Work w, uint node, int at, uint nameLength)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        var name = w.Journal;
+        var stem = nameLength > 96 ? 96u : nameLength;
+        for (var i = 0u; i < stem; i++) p.WriteUInt8(name, (int)i, p.ReadUInt8(w.Meta, at + 27 + (int)i));
+        for (var attempt = 0u; attempt <= 4096; attempt++)
+        {
+            var length = stem;
+            if (attempt != 0)
+            {
+                p.WriteUInt8(name, (int)stem, (byte)'$');
+                for (var digit = 1; digit <= 3; digit++)
+                    p.WriteUInt8(name, (int)stem + digit, (byte)('A' + (((attempt - 1) >> ((3 - digit) * 4)) & 15)));
+                length += 4;
+            }
+            var found = Sfs2Layout.Resolve(ref p, RecycledNode, name, length, w.Data, out var error);
+            if (found != 0) continue;
+            if (error != DOS.Error.ObjectNotFound) return Fail(ref w, error);
+            var request = new Request { Node = node, Directory = RecycledNode, Name = name, Length = length };
+            w.RecycleMove = true;
+            var moved = Rename(ref p, ref w, ref request);
+            w.RecycleMove = false;
+            return moved;
+        }
+        return Fail(ref w, DOS.Error.ObjectExists);
+    }
+
     public static bool Rename<T>(ref T p, ref Work w, ref Request r)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         if (r.Node == Sfs2Layout.RootNode) return Fail(ref w, DOS.Error.ObjectInUse);
         if (!Prepare(ref p, ref w) || !Parent(ref p, ref w, ref r)) return false;
+        if (w.Recycling && r.Node == RecycledNode) return Fail(ref w, DOS.Error.ObjectInUse);
+        if (w.Recycling && r.Directory == RecycledNode && !w.RecycleMove) return Fail(ref w, DOS.Error.ObjectInUse);
+        if (w.Recycling)
+        {
+            if (!Sfs2Layout.Describe(ref p, r.Node, w.Meta, out _, out _, out var from)) return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (w.RecycleMove && !CountRecycled(ref p, ref w, r.Node, 1)) return false;
+            if (!w.RecycleMove && from == RecycledNode && r.Directory != RecycledNode && !CountRecycled(ref p, ref w, r.Node, -1)) return false;
+        }
         var existing = Sfs2Layout.Resolve(ref p, r.Directory, r.Name, r.Length, w.Meta, out var error);
         if (existing != 0 && existing != r.Node) return Fail(ref w, DOS.Error.ObjectExists);
         if (existing == 0 && error != DOS.Error.ObjectNotFound) return Fail(ref w, error);
