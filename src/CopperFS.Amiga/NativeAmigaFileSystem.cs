@@ -53,7 +53,10 @@ public static partial class NativeAmigaFileSystem
     // The device's io_Error from this packet's failed transfer, and whether
     // the root may be invalid and needs the validator once the device works.
     internal const int FfsDeviceError = FfsSoftKey + 4, FfsNeedsValidation = FfsDeviceError + 4;
-    private const uint MountStateBytes = FfsNeedsValidation + 4;
+    // The packet sender's pr_WindowPtr while a packet is dispatched (see
+    // DeviceErrorRequester), and whether one is being dispatched.
+    internal const int RequesterWindowOffset = FfsNeedsValidation + 4, RequesterArmedOffset = RequesterWindowOffset + 4;
+    private const uint MountStateBytes = RequesterArmedOffset + 4;
     internal const int SmartNowOffset = FfsNow;
 #if COPPERFS_FFS_INDEX64
     internal const uint FfsIndexBytes = 64 * 1024;
@@ -64,9 +67,14 @@ public static partial class NativeAmigaFileSystem
 #endif
 #else
     // A DateStamp the handler fills before each SFS mutation, and the
-    // device's io_Error from this packet's failed transfer.
+    // device's io_Error from the last failed transfer (bit 8: a read). It
+    // stays until a write (or, for a read error, any transfer) succeeds, so
+    // every packet that fails because of that fault reports it.
     internal const int SmartNowOffset = (int)BaseStateBytes, SmartDeviceError = SmartNowOffset + 12;
-    private const uint MountStateBytes = BaseStateBytes + 16;
+    // Consecutive failed commits or recoveries; see RecoveryAttemptLimit.
+    internal const int SmartRecoveryFailures = SmartDeviceError + 4;
+    internal const int RequesterWindowOffset = SmartRecoveryFailures + 4, RequesterArmedOffset = RequesterWindowOffset + 4;
+    private const uint MountStateBytes = BaseStateBytes + 28;
 #endif
 #if COPPERFS_AUTOTRIM
 #if COPPERFS_FFS_HANDLER
@@ -1013,6 +1021,42 @@ public static partial class NativeAmigaFileSystem
             1u << APTR.ReadUInt8(port, ExecLayout.MsgPort.SignalBit));
     }
 #endif
+#if COPPERSTART_SFS_STANDALONE
+    // While a packet is dispatched, a persistent device error may show the
+    // requester in the sender's window, as Kickstart FFS does: a sender whose
+    // pr_WindowPtr is -1 gets no requester. Timer commits and mounts have no
+    // waiting caller and never show one.
+    private static void ArmRequester(APTR state, APTR packet)
+    {
+        var reply = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.PortOffset));
+        var task = reply.IsNull ? APTR.Null : APTR.FromPointer(APTR.ReadUInt32(reply, ExecLayout.MsgPort.SignalTask));
+        // NT_PROCESS (13) has pr_WindowPtr at 184; a plain task uses the default screen.
+        var window = task.IsNotNull && APTR.ReadUInt8(task, ExecLayout.Node.Type) == 13 ? APTR.ReadUInt32(task, 184) : 0u;
+        APTR.WriteUInt32(state, RequesterWindowOffset, window);
+        APTR.WriteUInt32(state, RequesterArmedOffset, 1);
+    }
+
+    // "Volume <name> has a read/write error" with Retry and Cancel. True
+    // when the user chose Retry.
+    internal static bool DeviceErrorRequester(APTR state)
+    {
+        if (APTR.ReadUInt32(state, RequesterArmedOffset) == 0) return false;
+        var window = APTR.ReadUInt32(state, RequesterWindowOffset);
+        var volume = APTR.ReadUInt32(state, NativeFileSystemStateCodec.VolumeOffset);
+        if (window == uint.MaxValue || volume == 0) return false;
+        var self = global::Amiga.Exec.FindTask(CString.FromPointer(0));
+        var saved = APTR.ReadUInt32(self, 184);
+        APTR.WriteUInt32(self, 184, window);
+        const int reportVolume = 2; // REPORT_VOLUME: arg1 is the volume node
+        var cancel = global::Amiga.DOS.ErrorReport((DOS.Error)AbortDiskError, reportVolume, volume, 0);
+        APTR.WriteUInt32(self, 184, saved);
+        return cancel == 0;
+    }
+    private const int AbortDiskError = 296; // ABORT_DISK_ERROR
+#else
+    internal static bool DeviceErrorRequester(APTR state) => false;
+#endif
+
     public static uint Run(APTR state)
     {
         var task = global::Amiga.Exec.FindTask(CString.FromPointer(0));
@@ -1162,16 +1206,20 @@ public static partial class NativeAmigaFileSystem
             var packet = APTR.FromPointer(APTR.ReadUInt32(message, NativeExecFieldCodec.NodeNameOffset));
             if (packet.IsNull) continue;
             var replyPort = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.PortOffset));
+#if COPPERSTART_SFS_STANDALONE
+            ArmRequester(state, packet);
+#endif
             Dispatch(state, packet);
+#if COPPERSTART_SFS_STANDALONE
+            APTR.WriteUInt32(state, RequesterArmedOffset, 0);
+#endif
 #if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
-            // Report the device's own error rather than "not validated".
-            // The error stays until a packet completes without failing on the
-            // volume state, so a failed timer commit is reported by the next
-            // packets that cannot proceed because of it.
-            var deviceError = APTR.ReadUInt32(state, SmartDeviceError);
-            if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) != (uint)DOS.Error.DiskNotValidated)
-                APTR.WriteUInt32(state, SmartDeviceError, 0);
-            else if (deviceError != 0) APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, deviceError);
+            // A packet that fails because of an unresolved device fault reports
+            // the device's own error rather than "not validated", whether the
+            // fault happened in this packet or in an earlier (timer) commit.
+            var deviceError = APTR.ReadUInt32(state, SmartDeviceError) & 0xFF;
+            if (deviceError != 0 && APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) == (uint)DOS.Error.DiskNotValidated)
+                APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, deviceError);
 #endif
 #if COPPERFS_AUTOTRIM
             if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) == (uint)DOS.Error.DiskNotValidated)
@@ -1268,7 +1316,13 @@ public static partial class NativeAmigaFileSystem
         if (action is not (DosPacketAction.Inhibit or DosPacketAction.Format or DosPacketAction.End or DosPacketAction.FreeLock))
             TryValidate(state);
         APTR.WriteUInt32(state, FfsDeviceError, 0);
+#if COPPERSTART_SFS_STANDALONE
+        ArmRequester(state, packet);
+#endif
         Dispatch(state, packet);
+#if COPPERSTART_SFS_STANDALONE
+        APTR.WriteUInt32(state, RequesterArmedOffset, 0);
+#endif
         var deviceError = APTR.ReadUInt32(state, FfsDeviceError);
         if (deviceError != 0)
         {
@@ -1683,8 +1737,29 @@ public static partial class NativeAmigaFileSystem
         InitializeSmartWriteWork(state, out var work);
         var success = NativeSfsExtension.Flush(state, ref work);
         if (!success) APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset, 1);
+        CountRecovery(state, success);
         return success;
     }
+
+    // After this many consecutive failed commits or recoveries the volume is
+    // treated as needing repair: mutations fail at once with the device's
+    // error, reads use the retained view, ACTION_FLUSH and the write timer
+    // keep retrying, and Inhibit may hand the volume to another handler.
+    internal const uint RecoveryAttemptLimit = 3;
+    private static void CountRecovery(APTR state, bool success)
+    {
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+        var failures = APTR.ReadUInt32(state, SmartRecoveryFailures);
+        APTR.WriteUInt32(state, SmartRecoveryFailures, success ? 0 : failures + 1);
+        if (success) APTR.WriteUInt32(state, SmartDeviceError, 0);
+#endif
+    }
+    private static bool NeedsRepair(APTR state) =>
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+        APTR.ReadUInt32(state, SmartRecoveryFailures) >= RecoveryAttemptLimit;
+#else
+        false;
+#endif
 
 #if COPPERFS_FFS_HANDLER && COPPERFS_NATIVE_FFS_READAHEAD
     internal static void OpenClassicTimer(APTR state, APTR port)
@@ -3320,6 +3395,9 @@ public static partial class NativeAmigaFileSystem
                 if (changedKey != 0 && (SpecializeFormat ? FormatIsSmart : Smart(state))) StampClosedSmartFile(state, changedKey);
 #endif
 #if COPPERSTART_SFS_TRST_BUFFERED || COPPERSTART_SFS2_TRST_GROUPED
+                // DOS frees the handle whatever Close returns, so a failed
+                // commit still retires the object; the buffered file stays in
+                // the retained view for a later commit.
                 if (changedKey != 0 && (SpecializeFormat ? FormatIsSmart : Smart(state)) &&
 #if COPPERFS_SFS_GROUPED
                     !NativeSfsExtension.CanDeferClose(state) &&
@@ -3328,7 +3406,7 @@ public static partial class NativeAmigaFileSystem
                     !NativeSfs2Bridge.CanDeferClose(state) &&
 #endif
                     !FlushSmart(state))
-                { error = DOS.Error.DiskNotValidated; break; }
+                    error = DOS.Error.DiskNotValidated;
 #endif
                 if (retired.IsNotNull && action == DosPacketAction.End && (SpecializeFormat ? FormatIsSmart : Smart(state)) &&
                     APTR.ReadUInt32(state, SmartReservationsOffset) != 0)
@@ -3354,7 +3432,7 @@ public static partial class NativeAmigaFileSystem
 #endif
                 if (retired.IsNotNull) FreeObject(state, retired);
                 if (changedKey != 0) NativeFileSystemNotifications.Changed(state, changedKey);
-                result = -1;
+                result = error == DOS.Error.None ? -1 : 0;
                 break;
         }
         APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result1Offset, unchecked((uint)result));
@@ -3391,7 +3469,14 @@ public static partial class NativeAmigaFileSystem
         InvalidateDirectoryCursors(state);
         if (inhibit)
         {
-            if (!((SpecializeFormat ? FormatIsSmart : Smart(state)) ? FlushSmart(state) : p.Flush())) { error = DOS.Error.DiskNotValidated; return 0; }
+            if (!((SpecializeFormat ? FormatIsSmart : Smart(state)) ? FlushSmart(state) : p.Flush()))
+            {
+                // A volume whose device keeps failing is handed over anyway, as
+                // Kickstart FFS does, so a repair tool or another handler can
+                // take it: buffered changes that never reached the disk are
+                // dropped, and the next mount recovers what the disk holds.
+                if (!NeedsRepair(state) || !NativeSfsExtension.DropPendingWrites(state)) { error = DOS.Error.DiskNotValidated; return 0; }
+            }
 #if COPPERFS_SFS2_OWNED
             NativeSfs2Bridge.Suspend(state);
 #endif
@@ -3468,14 +3553,20 @@ public static partial class NativeAmigaFileSystem
             return;
         }
 #if COPPERSTART_NATIVE_SFS_WRITES
-        if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset) != 0 && SmartMediaAccess(action))
+        // Inhibit runs its own commit: a volume needing repair can then be
+        // handed over (SetInhibited).
+        if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset) != 0 &&
+            SmartMediaAccess(action) && action != DosPacketAction.Inhibit)
         {
 #if COPPERSTART_SFS_STANDALONE && COPPERSTART_NATIVE_SFS2
             var pathCache = APTR.FromPointer(APTR.ReadUInt32(state, SmartEnumerationCacheOffset));
             if (NativeSfs2Bridge.IsSfs2(state) && pathCache.IsNotNull) ClearSfs2Lookup(pathCache);
 #endif
             InitializeSmartWriteWork(state, out var recovery);
-            var recovered = NativeSfsExtension.Recover(state, ref recovery) && p.Flush();
+            // Past the attempt limit only ACTION_FLUSH (and the timer) retry.
+            var attempt = !NeedsRepair(state) || action == DosPacketAction.Flush;
+            var recovered = attempt && NativeSfsExtension.Recover(state, ref recovery) && p.Flush();
+            if (attempt) CountRecovery(state, recovered);
             // While the device refuses writes, a failed commit keeps its accepted
             // view attached as the redo overlay, which is the complete logical
             // volume. Packets that only read are served from it; mutations wait
@@ -4163,6 +4254,21 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
 
     private const byte IoErrorNoCommand = unchecked((byte)-3); // IOERR_NOCMD
 
+    // A recorded SFS write error ends when a write (not just a flush)
+    // succeeds or a commit or recovery completes; a packet that succeeds
+    // despite a failed optional write does not end it. A read error also
+    // ends with a successful read; a
+    // read error also ends with a successful read.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TransferSucceeded(ushort command)
+    {
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+        var recorded = APTR.ReadUInt32(state, NativeAmigaFileSystem.SmartDeviceError);
+        if (recorded != 0 && (command is 3 or 25 || (recorded & 0x100) != 0 && command is 2 or 24))
+            APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartDeviceError, 0);
+#endif
+    }
+
     public bool Transfer(ushort command, ulong byteOffset, uint bytes, APTR buffer)
     {
         var request = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.RequestOffset));
@@ -4172,33 +4278,41 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoByteOffset, (uint)byteOffset);
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
         global::Amiga.Exec.DoIO(request);
-        if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
+        if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes)
+        { TransferSucceeded(command); return true; }
         // A device without CMD_UPDATE writes through: nothing to flush.
         if (command == 4 && APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == IoErrorNoCommand) return true;
-#if COPPERFS_FFS_HANDLER
-        // Retry a failed write once, as Kickstart FFS rewrites a buffer whose
-        // write failed; a transient device error then goes unnoticed.
-        if (command is 3 or 25)
+        return RetryFailedTransfer(request, command, (uint)(byteOffset >> 32), bytes);
+    }
+
+    // After a failed DoIO of the common request (Transfer and the direct
+    // 32-bit path). As Kickstart FFS does, rewrite a failed write once so a
+    // transient device error goes unnoticed. A persistent error then puts up
+    // the "has a read/write error" requester when the caller allows one;
+    // Retry repeats the transfer, Cancel records and reports the error.
+    private bool RetryFailedTransfer(APTR request, ushort command, uint highOffset, uint bytes)
+    {
+#if COPPERFS_FFS_HANDLER || COPPERSTART_SFS_STANDALONE
+        var retried = command is not (3 or 25);
+        while (true)
         {
-            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
+            if (retried && !NativeAmigaFileSystem.DeviceErrorRequester(state)) break;
+            retried = true;
+            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, highOffset);
             global::Amiga.Exec.DoIO(request);
-            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
+            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes)
+            { TransferSucceeded(command); return true; }
         }
+#endif
+#if COPPERFS_FFS_HANDLER
         RecordDeviceError(request);
         if (command is 2 or 3 or 24 or 25) FailFfsBlockIo();
         else ForgetFfsIndex();
 #elif COPPERSTART_SFS_STANDALONE
-        // As Kickstart FFS and SmartFilesystem do, rewrite a failed write once
-        // so a transient device error goes unnoticed, and report the device's
-        // own io_Error (a short transfer counts as 20) if it persists.
-        if (command is 3 or 25)
-        {
-            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
-            global::Amiga.Exec.DoIO(request);
-            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
-        }
+        // Report the device's own io_Error (a short transfer counts as 20).
         uint deviceError = APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset);
         if (deviceError == 0 || deviceError > 127) deviceError = 20;
+        if (command is 2 or 24) deviceError |= 0x100;
         APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartDeviceError, deviceError);
 #endif
 #if COPPERFS_AUTOTRIM
@@ -5394,22 +5508,9 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, 0);
         global::Amiga.Exec.DoIO(request);
         if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 &&
-            APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
-#if COPPERFS_FFS_HANDLER
-        if (command == 3)
-        {
-            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, 0);
-            global::Amiga.Exec.DoIO(request);
-            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 &&
-                APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
-        }
-        RecordDeviceError(request);
-        FailFfsBlockIo();
-#endif
-#if COPPERFS_AUTOTRIM
-        NativeAutomaticTrim.TransportFailed(state);
-#endif
-        return false;
+            APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes)
+        { TransferSucceeded(command); return true; }
+        return RetryFailedTransfer(request, command, 0, bytes);
     }
 
     // Keep the split/bounce/TD64 path outside the common request's register

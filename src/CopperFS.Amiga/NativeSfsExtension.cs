@@ -439,6 +439,43 @@ public static partial class NativeSfsExtension
 #endif
     }
 
+    // Discard buffered changes that could not be committed: the accepted
+    // group, the redo overlay and queued home writes. Only for a volume whose
+    // device keeps failing and that is being handed over (Inhibit). False
+    // when this profile cannot reset its buffers in place.
+    internal static bool DropPendingWrites(APTR state)
+    {
+#if !COPPERSTART_SFS_STANDALONE || COPPERFS_SFS_POOL || COPPERFS_FFS_HANDLER
+        return false;
+#else
+        var p = new NativeFileSystemPlatform(state);
+        var group = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartRangeBufferOffset));
+        var reset = true;
+        if (group.IsNotNull)
+        {
+#if COPPERSTART_SFS2_TRST_GROUPED
+            if (NativeSfs2Bridge.IsSfs2(state))
+                reset = AmigaSmartFileSystem2WriteCore.InitializeTrstGroup(ref p, group, APTR.ReadUInt32(group, 8));
+            else
+#endif
+#if COPPERSTART_SFS_TRST_BUFFERED
+                reset = InitializeNativeTrstGroup(ref p, group, APTR.ReadUInt32(group, 8));
+#else
+                reset = true; // strict profiles keep no accepted group
+#endif
+        }
+        if (!reset) return false;
+        p.RedoOverlay = APTR.Null;
+        var queue = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartWriteCombinerOffset));
+        if (queue.IsNotNull) AmigaFileSystemWriteCombiner.Discard(ref p, queue);
+        APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartDeviceDirtyOffset, 0);
+#if !COPPERFS_FFS_HANDLER
+        APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartRecoveryFailures, 0);
+#endif
+        return true;
+#endif
+    }
+
     public static bool Resize(APTR state, ref AmigaSmartFileSystemWriteCore.Work work, uint node, uint bytes)
     {
 #if COPPERSTART_SFS_STANDALONE

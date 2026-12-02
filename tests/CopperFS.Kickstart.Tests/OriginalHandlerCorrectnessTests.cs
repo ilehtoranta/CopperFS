@@ -306,6 +306,7 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
             for (var frame = 0; frame < 100000 && !done && !failed; frame++)
             {
                 if (writeProfiler == null) machine.ExecuteFrame(); else writeProfiler.ExecuteFrame();
+                hook.Frame(machine);
                 if (hook.CutAfterFrame) throw new PowerCut();
             }
             frames = machine.CompletedFrames; pc = machine.Cpu.ProgramCounter;
@@ -368,6 +369,8 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
     private class WritableHook(Action<FileStream>? afterFlush = null) : IAmigaHardfileIoHook
     {
         public virtual bool CutAfterFrame => false;
+        // Called after every emulated frame, e.g. to type at a requester.
+        public virtual void Frame(CopperMod.Amiga.Lightweight.LightweightA500Machine machine) { }
         public int ReadCommands, WriteCommands, Writes, Flushes;
         public long ReadBytes, WriteBytes;
         public Action<ushort>? CommandObserved;
