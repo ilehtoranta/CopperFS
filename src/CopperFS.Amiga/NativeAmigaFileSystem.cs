@@ -274,6 +274,12 @@ public static partial class NativeAmigaFileSystem
         DosPacketAction.SetFileSize or DosPacketAction.DeleteObject or DosPacketAction.RenameObject or
         DosPacketAction.CreateDirectory or DosPacketAction.SetProtection or
         DosPacketAction.SetComment or DosPacketAction.SetDate or (DosPacketAction)DosNativeExtendedPacketAction.SetFileSize64;
+    private static bool SmartReadOnly(DosPacketAction action) => action is
+        DosPacketAction.LocateObject or DosPacketAction.FindInput or DosPacketAction.Read or DosPacketAction.Seek or
+        DosPacketAction.ExamineObject or DosPacketAction.ExamineNext or DosPacketAction.ExamineFileHandle or
+        DosPacketAction.CopyDirectory or DosPacketAction.Parent or DosPacketAction.ParentFileHandle or
+        DosPacketAction.CopyDirectoryFromFileHandle or DosPacketAction.SameLock or DosPacketAction.Info or DosPacketAction.DiskInfo or
+        DosPacketAction.ReadLink;
     private static bool SmartMediaAccess(DosPacketAction action) => action is not
         (DosPacketAction.End or DosPacketAction.FreeLock or DosPacketAction.RemoveNotify or
          DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or DosPacketAction.DiskType or
@@ -3469,7 +3475,13 @@ public static partial class NativeAmigaFileSystem
             if (NativeSfs2Bridge.IsSfs2(state) && pathCache.IsNotNull) ClearSfs2Lookup(pathCache);
 #endif
             InitializeSmartWriteWork(state, out var recovery);
-            if (!NativeSfsExtension.Recover(state, ref recovery) || !p.Flush())
+            var recovered = NativeSfsExtension.Recover(state, ref recovery) && p.Flush();
+            // While the device refuses writes, a failed commit keeps its accepted
+            // view attached as the redo overlay, which is the complete logical
+            // volume. Packets that only read are served from it; mutations wait
+            // for a recovery that succeeds.
+            if (!recovered && p.RedoOverlay.IsNotNull && SmartReadOnly(action)) { }
+            else if (!recovered)
             {
                 APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result1Offset, action is DosPacketAction.Read or DosPacketAction.Write or
                     DosPacketAction.Seek or
@@ -3477,7 +3489,7 @@ public static partial class NativeAmigaFileSystem
                 APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, (uint)DOS.Error.DiskNotValidated);
                 return;
             }
-            APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset, 0);
+            else APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset, 0);
         }
 #endif
         var a = APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument1Offset);

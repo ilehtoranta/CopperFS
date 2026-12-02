@@ -81,6 +81,34 @@ public sealed partial class OriginalHandlerCorrectnessTests
         Assert.Equal(100u, copper[20]);
     }
 
+    // While every write fails and a commit has failed, the volume stays
+    // readable (existing and accepted files) and recovers once the device
+    // works (SfsDegradedProbe). No 1.279 arm: it retries the failing write
+    // indefinitely and never completes the probe.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsStaysReadableWhileWritesFail(string media)
+    {
+        var root = SfsReference.Root("degraded", media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var results = new Dictionary<string, uint[]>();
+        foreach (var (arm, handler) in new[] { ("copper", SfsReference.Candidate(media)) })
+        {
+            var device = new FailingDevice { RootOffset = -1 };
+            await Run(root, media, arm, handler, SfsReference.Media(media), true, "SfsDegradedProbe::" + SfsReference.Stem(media),
+                storage: device, observe: (mark, _, _, _, _) => { if (mark is >= 227 and <= 231) device.Mode = mark; });
+            results[arm] = ProbeData(root, arm).Take(10).ToArray();
+            output.WriteLine($"{media} {arm} (failed {device.FailedWrites} writes): " + string.Join(",", results[arm]));
+        }
+        var copper = results["copper"];
+        // A write the device refuses is either accepted (and readable now and
+        // after recovery) or refused with the device error and never appears.
+        var accepted = copper[1] == 1;
+        Assert.True(accepted || (copper[1] & 0xFFFF) == 20, string.Join(",", copper));
+        Assert.True(copper[0] == 1 && copper[2] == 1 && copper[4] == 1 && (accepted ? copper[3] == 1 : (copper[3] & 0xFFFF) == 205), string.Join(",", copper));
+        Assert.True(copper[7] == 1 && copper[9] == 1 && (accepted ? copper[8] == 1 : (copper[8] & 0xFFFF) == 205), string.Join(",", copper));
+    }
+
     // 227: every write fails. 228: healthy. 229: the next write fails once.
     // 230: every read fails. 231: every write except to the root fails.
     private sealed class FailingDevice : WritableHook
