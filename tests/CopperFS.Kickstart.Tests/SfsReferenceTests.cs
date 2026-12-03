@@ -155,6 +155,18 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "; see " + SfsReference.Root("links", media));
     }
 
+    // ACTION_INHIBIT (InhibitProbe): lookups, opens, reads, Examine and Info
+    // while inhibited, nesting, then both root blocks destroyed while inhibited.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalInhibit(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("inhibit", media, "InhibitProbe", "Setup", ["", "Corrupt"], _ => true,
+            InhibitProbe.Words);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279: " + string.Join(", ", mismatches) +
+            "; see " + SfsReference.Root("inhibit", media));
+    }
+
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]
     public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)

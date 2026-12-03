@@ -2776,14 +2776,16 @@ public static partial class NativeAmigaFileSystem
     }
 #endif
 
-    // While inhibited, Kickstart 3.1 FFS answers media packets without touching
-    // the disk: name lookups see no DOS disk (225) and existing locks and
-    // handles see no mounted volume (218). Release, inhibit and status
-    // packets still run. SFS keeps its own gate in the general dispatcher.
+    // While inhibited, Kickstart 3.1 FFS and SmartFilesystem 1.279 answer media
+    // packets without touching the disk: name lookups see no DOS disk (225) and
+    // existing locks and handles see no mounted volume (218), Info included.
+    // Release, inhibit and status packets still run, and DiskInfo reports
+    // ID_BUSY. The same gate holds after an uninhibit found no valid volume
+    // (NoVolume).
     private static bool RefuseInhibited(APTR state, APTR packet, DosPacketAction action)
     {
-        if ((SpecializeFormat ? FormatIsSmart : Smart(state)) || action is DosPacketAction.Inhibit or DosPacketAction.FreeLock or
-            DosPacketAction.End or DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or DosPacketAction.Info or
+        if (action is DosPacketAction.Inhibit or DosPacketAction.FreeLock or
+            DosPacketAction.End or DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or
             DosPacketAction.DiskInfo or DosPacketAction.Flush or DosPacketAction.MoreCache or DosPacketAction.DiskType or
             DosPacketAction.RemoveNotify or DosPacketAction.Format) // Format is sent to an inhibited volume
             return false;
@@ -3439,10 +3441,20 @@ public static partial class NativeAmigaFileSystem
         APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, (uint)error);
     }
 
+    // InhibitedOffset value while not inhibited but without a mounted volume:
+    // the last uninhibit found no valid root. The next inhibit/uninhibit retries.
+    private const uint NoVolume = 0x80000000;
+
     private static int SetInhibited(ref NativeFileSystemPlatform p, APTR state, bool inhibit, out DOS.Error error)
     {
         // Kickstart FFS nests inhibits: only the matching last release remounts.
         var depth = APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset);
+        if (depth == NoVolume)
+        {
+            // Nothing is mounted, so there is nothing to flush or suspend.
+            if (inhibit) APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, 1);
+            error = DOS.Error.None; return -1;
+        }
         if (inhibit && depth != 0)
         {
             APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, depth + 1);
@@ -3510,7 +3522,12 @@ public static partial class NativeAmigaFileSystem
                 mounted = (SpecializeFormat ? FormatIsSmart : Smart(state)) ? NativeSfsExtension.Mount(state) : AmigaDiskFileSystemCore.Mount(ref p, Metadata(state), out _);
             }
             if (!mounted)
-            { error = DOS.Error.DiskNotValidated; return 0; }
+            {
+                // Like Kickstart FFS and 1.279, the release succeeds and the
+                // volume reads as not a DOS disk until a later remount works.
+                APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, NoVolume);
+                return -1;
+            }
             APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, 0);
 #if COPPERFS_FFS_HANDLER
             APTR.WriteUInt32(state, FfsNeedsValidation, 1);
@@ -3931,6 +3948,20 @@ public static partial class NativeAmigaFileSystem
             case DosPacketAction.DiskInfo:
                 var info = APTR.FromPointer((action == DosPacketAction.Info ? b : a) << 2);
                 if (!p.IsMapped(info, 36)) { error = DOS.Error.BadNumber; break; }
+                var inhibitDepth = APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset);
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && inhibitDepth != 0 && inhibitDepth != NoVolume)
+                {
+                    // SmartFilesystem 1.279 answers an inhibited DiskInfo without
+                    // the disk: ID_BUSY, validated, every block counted as used.
+                    p.Clear(info, 36);
+                    p.WriteUInt32(info, 8, 82);
+                    p.WriteUInt32(info, 12, p.BlockCount - p.ReservedBlocks - 1);
+                    p.WriteUInt32(info, 16, p.BlockCount - p.ReservedBlocks - 1);
+                    p.WriteUInt32(info, 20, p.BlockBytes);
+                    p.WriteUInt32(info, 24, 0x42555359); // ID_BUSY
+                    result = -1;
+                    break;
+                }
                 var counted = (SpecializeFormat ? FormatIsSmart : Smart(state))
                     ? NativeSfsExtension.CountUsed(state, out var smartUsed)
                     : ClassicUsed(state, ref p, out smartUsed);
@@ -3951,6 +3982,8 @@ public static partial class NativeAmigaFileSystem
                 p.WriteUInt32(info, 20, p.BlockBytes);
                 p.WriteUInt32(info, 24, APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset));
                 p.WriteUInt32(info, 28, APTR.ReadUInt32(state, NativeFileSystemStateCodec.VolumeOffset) >> 2);
+                // Kickstart 3.1 FFS keeps the counts but reports ID_BUSY and no volume.
+                if (inhibitDepth != 0 && inhibitDepth != NoVolume) { p.WriteUInt32(info, 24, 0x42555359); p.WriteUInt32(info, 28, 0); }
                 result = -1;
                 break;
 #if COPPERFS_READ_ONLY_FLOPPY
