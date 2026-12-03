@@ -167,6 +167,34 @@ public sealed partial class OriginalHandlerCorrectnessTests
             "; see " + SfsReference.Root("inhibit", media));
     }
 
+    // ACTION_FORMAT on SFS (FormatPacketProbe): refused while not inhibited,
+    // with a lock held, then formatted; what DOS sees afterwards and on the
+    // next boot. Blank: an all-zero partition, then formatted through DOS.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalFormatPacket(string media)
+    {
+        var root = SfsReference.Root("formatpacket", media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var stem = SfsReference.Stem(media);
+        var image = await Run(root, media, "original-setup", SfsReference.Original, SfsReference.Media(media), true, "InhibitProbe::" + stem + "Setup");
+        var blank = new byte[image.Length];
+        var results = new Dictionary<string, uint[]>();
+        foreach (var (arm, handler) in new[] { ("Original", SfsReference.Original), ("Copper", SfsReference.Candidate(media)) })
+        {
+            var label = arm.ToLowerInvariant();
+            var formatted = await Run(root, media, label, handler, image, true, "FormatPacketProbe::" + stem);
+            var words = ProbeData(root, label).Take(FormatPacketProbe.Words);
+            await Run(root, media, label + "-use", handler, formatted, true, "FormatPacketProbe::" + stem + "Use");
+            words = words.Concat(ProbeData(root, label + "-use").Take(4));
+            await Run(root, media, label + "-blank", handler, blank, true, "FormatPacketProbe::" + stem + "Blank");
+            results[arm] = words.Concat(ProbeData(root, label + "-blank").Take(15)).ToArray();
+            output.WriteLine($"{media} {arm}: " + string.Join(",", results[arm]));
+        }
+        File.WriteAllText(Path.Combine(root, "formatpacket.json"), JsonSerializer.Serialize(results, Json));
+        Assert.True(results["Original"].SequenceEqual(results["Copper"]), "Differs from SmartFilesystem 1.279; see " + root);
+    }
+
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]
     public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)
