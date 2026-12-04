@@ -2820,14 +2820,22 @@ public static partial class NativeAmigaFileSystem
     }
 #endif
 
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION
+    private const DosPacketAction SfsTaggedFormat = (DosPacketAction)0xF00067;
+#endif
+
     // While inhibited, Kickstart 3.1 FFS and SmartFilesystem 1.279 answer media
     // packets without touching the disk: name lookups see no DOS disk (225) and
     // existing locks and handles see no mounted volume (218), Info included.
     // Release, inhibit and status packets still run, and DiskInfo reports
     // ID_BUSY. The same gate holds after an uninhibit found no valid volume
-    // (NoVolume).
+    // (NoVolume). The Full ROM's tagged SFS format packet also passes, so an
+    // inhibited FFS volume can be reformatted as SFS.
     private static bool RefuseInhibited(APTR state, APTR packet, DosPacketAction action)
     {
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION
+        if (action == SfsTaggedFormat) return false;
+#endif
         if (action is DosPacketAction.Inhibit or DosPacketAction.FreeLock or
             DosPacketAction.End or DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or
             DosPacketAction.DiskInfo or DosPacketAction.Flush or DosPacketAction.MoreCache or DosPacketAction.DiskType or
@@ -3618,7 +3626,7 @@ public static partial class NativeAmigaFileSystem
         var metadata = Metadata(state);
         var data = Data(state);
 #if COPPERSTART_FULL_FILESYSTEM_EXTENSION
-        if (action == DosPacketAction.Format || (uint)action == 0xF00067)
+        if (action is DosPacketAction.Format or SfsTaggedFormat)
         {
             var formatted = FormatVolume(state, packet, out var formatError);
             APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result1Offset, formatted ? uint.MaxValue : 0);
