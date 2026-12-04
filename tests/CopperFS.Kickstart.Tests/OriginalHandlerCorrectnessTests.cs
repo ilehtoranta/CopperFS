@@ -362,6 +362,7 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
         entry.StartsWith("ErrorCodeProbe::", StringComparison.Ordinal) || entry.StartsWith("FibProbe::", StringComparison.Ordinal) ||
         entry.StartsWith("ExAllProbe::", StringComparison.Ordinal) || entry.StartsWith("MiscPacketProbe::", StringComparison.Ordinal) ||
         entry.StartsWith("LongNameProbe::", StringComparison.Ordinal) || entry.StartsWith("PendingTrimProbe::", StringComparison.Ordinal) ||
+        entry.StartsWith("MediaChangeProbe::", StringComparison.Ordinal) ||
         // SFS reference-lane probes (SfsReferenceTests): SfsXxxProbe::.
         entry.StartsWith("Sfs", StringComparison.Ordinal) && entry.Contains("Probe::", StringComparison.Ordinal);
 
