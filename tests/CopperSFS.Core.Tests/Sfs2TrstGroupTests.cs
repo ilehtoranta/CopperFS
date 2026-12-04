@@ -111,6 +111,39 @@ public sealed class Sfs2TrstGroupTests
         Assert.Equal(Manifest(expected.Snapshot(), bytes), Manifest(disk.Snapshot(), bytes));
     }
 
+    // A device error at any point of the group commit must not lose writes
+    // DOS already acknowledged: either the journal was published (recovery
+    // rolls it forward) or the accepted view stays attached for a retry.
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public void FailedPublicationKeepsAcknowledgedWrites(bool owned)
+    {
+        var (image, node) = Seed(); var seed = new StudyDisk(image, 512);
+        PutFile(ref seed, node, 0, StudyFixture.Pattern(8192)); image = seed.Snapshot();
+        var expected = new StudyDisk(image, 512);
+        PutFile(ref expected, node, 0, [91]); PutFile(ref expected, node, 1024, [92]);
+        var final = Manifest(expected.Snapshot());
+        var failures = 0;
+        for (var at = 1; at <= 40; at++)
+        {
+            var disk = new StudyDisk(image, 512);
+            Initialize(ref disk, owned);
+            Accept(ref disk, node, 91); Accept(ref disk, node, 92, 1024);
+            disk.FailAtEvent = disk.Events + at;
+            var w = WorkFor(disk);
+            var flushed = FlushTrstGroup(ref disk, ref w, disk.BatchBuffer);
+            disk.FailAtEvent = 0;
+            if (!flushed)
+            {
+                failures++;
+                w = WorkFor(disk);
+                Assert.True(RecoverTrstGroup(ref disk, ref w, disk.BatchBuffer), $"at {at}: {w.Error}");
+            }
+            Assert.False(TrstGroupPending(ref disk, disk.BatchBuffer));
+            Assert.Equal(final, Manifest(disk.Snapshot()));
+        }
+        Assert.True(failures > 0);
+    }
+
     [Theory] [InlineData(false)] [InlineData(true)]
     public void NewDataRemainsPrivateAndTrimCannotCertifyPendingGroup(bool owned)
     {

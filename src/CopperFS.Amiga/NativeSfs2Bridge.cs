@@ -26,7 +26,20 @@ internal static class NativeSfs2Bridge
         return true;
     }
 
-    private static AmigaSmartFileSystem2WriteCore.Work Work(APTR state) => new()
+    private static AmigaSmartFileSystem2WriteCore.Work Work(APTR state)
+    {
+        var work = BaseWork(state);
+#if COPPERSTART_SFS_STANDALONE
+        // SmartFilesystem 1.279 dates new objects and the directories it changes.
+        var now = APTR.FromPointer(state.Raw + NativeAmigaFileSystem.SmartNowOffset);
+        global::Amiga.DOS.DateStamp(now);
+        work.StampTime = true;
+        work.Now = APTR.ReadUInt32(now, 0) * 86400 + APTR.ReadUInt32(now, 4) * 60 + APTR.ReadUInt32(now, 8) / 50;
+#endif
+        return work;
+    }
+
+    private static AmigaSmartFileSystem2WriteCore.Work BaseWork(APTR state) => new()
     {
         Meta = NativeAmigaFileSystem.Metadata(state), Data = NativeAmigaFileSystem.Data(state),
         Bitmap = NativeAmigaFileSystem.Bitmap(state),
@@ -249,7 +262,8 @@ internal static class NativeSfs2Bridge
         ref AmigaSmartFileSystemWriteCore.Request request, uint operation, uint argument)
     {
         var r = new AmigaSmartFileSystem2WriteCore.Request { Node = request.Node, Directory = request.Directory,
-            Position = operation == 8 ? request.Length : request.Position, Name = request.Name, Buffer = request.Buffer, Length = request.Length };
+            Position = operation == 8 ? request.Length : request.Position, Name = request.Name, Buffer = request.Buffer, Length = request.Length,
+            LinkTarget = request.LinkTarget, LinkLength = request.LinkLength };
         var kind = operation switch
         {
             2 => argument != 0 ? AmigaSmartFileSystem2WriteCore.TrstOperation.CreateDirectory : AmigaSmartFileSystem2WriteCore.TrstOperation.CreateFile,

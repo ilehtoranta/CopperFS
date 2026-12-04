@@ -944,11 +944,12 @@ public sealed class SequentialReadHandlerTests
 
     [SequentialHandlerTheory]
     [InlineData(false)] [InlineData(true)]
-    public void InhibitedSmartReadsKeepTheGeneralDecoderNoDiskResult(bool m68020)
+    public void InhibitedSmartReadsSeeNoMountedVolume(bool m68020)
     {
         var f = new Fixture(true, m68020);
         f.Bus.WriteLong(Fixture.State + 1744, 1); // Native mount's inhibit word.
-        f.Read(0, 512, expected: -1, error: DOS.Error.NoDisk);
+        // SmartFilesystem 1.279 and Kickstart FFS: handles see no mounted volume.
+        f.Read(0, 512, expected: -1, error: DOS.Error.DeviceNotMounted);
         Assert.Empty(f.Reads);
     }
 
@@ -959,7 +960,7 @@ public sealed class SequentialReadHandlerTests
         var f = new Fixture(true, m68020);
         f.EnableFixedDiskOpens();
         f.Bus.WriteLong(Fixture.State + 1744, 1);
-        f.OpenForInput('F', DOS.Error.NoDisk);
+        f.OpenForInput('F', DOS.Error.NotADosDisk);
         const uint reservations = Fixture.State + 2052, packet = 0x6000;
         f.Bus.WriteLong(reservations, 2);
         f.Bus.WriteLong(reservations + 4, 8);  // File's node

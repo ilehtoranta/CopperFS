@@ -47,6 +47,142 @@ public sealed partial class OriginalHandlerCorrectnessTests
         Directory.Delete(root, true);
     }
 
+    // The same device faults on SFS and SFS2 media. Every failure a program
+    // sees must carry the device's own error, and once the device recovers
+    // the volume must be valid and writable with earlier files intact, as
+    // with SmartFilesystem 1.279 (whose words are recorded for comparison).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsReportsDeviceErrorsAndRecovers(string media)
+    {
+        var root = SfsReference.Root("deverr", media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var initial = SfsReference.Media(media);
+        var results = new Dictionary<string, uint[]>();
+        foreach (var (arm, handler) in new[] { ("original", SfsReference.Original), ("copper", SfsReference.Candidate(media)) })
+        {
+            var device = new FailingDevice { RootOffset = 0 };
+            await Run(root, media, arm, handler, initial, true, "DeviceErrorProbe::" + SfsReference.Stem(media),
+                storage: device, observe: (mark, _, _, _, _) => { if (mark is >= 227 and <= 231) device.Mode = mark; });
+            results[arm] = ProbeData(root, arm).Take(DeviceErrorProbe.Words).ToArray();
+            output.WriteLine($"{media} {arm} (failed {device.FailedWrites} writes, {device.FailedReads} reads): " + string.Join(",", results[arm]));
+        }
+        var copper = results["copper"];
+        // Files written while healthy succeed; every reported failure is 20.
+        foreach (var i in new[] { 0, 10, 16, 22, 26 }) Assert.True(copper[i] == 1, $"word {i}: " + string.Join(",", copper));
+        foreach (var i in new[] { 2, 4, 6, 13, 19 }) Assert.True(copper[i] is 0 or 20 or 232, $"word {i}: " + string.Join(",", copper));
+        foreach (var i in new[] { 1, 3, 23 }) Assert.True((copper[i] & 0xFFFF) is 0 or 1 or 20 or 2000 or 0xFFFF, $"word {i}: " + string.Join(",", copper));
+        // The volume is valid (82) after each fault and keeps its files.
+        foreach (var i in new[] { 7, 11, 14, 21, 24 }) Assert.True(copper[i] == 82, $"word {i}: " + string.Join(",", copper));
+        foreach (var i in new[] { 9, 25, 27 }) Assert.True(copper[i] == 1, $"word {i}: " + string.Join(",", copper));
+        Assert.Equal(100u, copper[20]);
+    }
+
+    // A persistent write error puts up the read/write error requester for a
+    // caller that allows requesters. Retry (Left-Amiga V) after the device
+    // recovers completes the flush; Cancel (Left-Amiga B) reports the device
+    // error and keeps the buffered file for a later flush. CopperSFS only:
+    // SmartFilesystem 1.279 never reports this fault (see the degraded test).
+    [SfsReferenceTheory]
+    [InlineData("sfs", true)] [InlineData("sfs", false)]
+    [InlineData("sfs2", true)] [InlineData("sfs2", false)]
+    public async System.Threading.Tasks.Task CopperSfsAsksBeforeGivingUpOnAWrite(string media, bool retry)
+    {
+        var root = SfsReference.Root("requester-" + (retry ? "retry" : "cancel"), media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var device = new RequesterDevice(retry);
+        await Run(root, media, "copper", SfsReference.Candidate(media), SfsReference.Media(media), true,
+            "SfsRequesterProbe::" + SfsReference.Stem(media), storage: device,
+            observe: (mark, _, _, _, _) => { if (mark is 228 or 232) device.Mode = mark; });
+        var data = ProbeData(root, "copper").Take(7).ToArray();
+        output.WriteLine($"{media} {(retry ? "retry" : "cancel")}: requesters {device.Answers}, failed writes {device.FailedWrites}: " + string.Join(",", data));
+        Assert.True(device.Answers >= 1, "No requester appeared.");
+        Assert.True(data[0] == 1 && data[1] == 1 && data[4] == 1 && data[6] == 1, string.Join(",", data));
+        if (retry)
+        {
+            // Retry after the device recovers completes the write and flush.
+            Assert.Equal(1, device.Answers);
+            Assert.True(data[2] == 1 && data[3] == 1 && data[5] == 1, string.Join(",", data));
+        }
+        else
+        {
+            // Cancel reports the device's error (20) from the packet that
+            // asked. A refused Open leaves no file (205); a refused Write
+            // (0x2xxxx) leaves the file without the refused bytes; a refused
+            // Close or flush keeps the whole file for the later flush.
+            Assert.True((data[2] & 0xFFFF) == 20 || data[3] == 20, string.Join(",", data));
+            var outcome = data[2] >> 16;
+            Assert.True(outcome switch
+            {
+                1 => data[5] == 0x1_0000u + 205,
+                2 => data[5] >> 16 == 2 && (data[5] & 0xFFFF) < 1500,
+                _ => data[5] == 1,
+            }, string.Join(",", data));
+        }
+    }
+
+    // Fails writes during mark 232. Once failures stop for 100 frames (the
+    // handler is waiting at a requester) it types the answer; for Retry it
+    // lets the device recover first.
+    private sealed class RequesterDevice(bool retry) : WritableHook
+    {
+        public int Mode = 228, FailedWrites, Answers;
+        private int seen, quiet, step = -1;
+        public override void Write(FileStream backing, long offset, ReadOnlySpan<byte> source)
+        {
+            if (Mode == 232) { FailedWrites++; throw new IOException("Injected write failure"); }
+            base.Write(backing, offset, source);
+        }
+        public override void Frame(CopperMod.Amiga.Lightweight.LightweightA500Machine machine)
+        {
+            if (step >= 0)
+            {
+                // Left-Amiga down, key down, key up, Left-Amiga up, two frames apart.
+                var key = retry ? (byte)0x34 : (byte)0x35;
+                if (step == 0) machine.SetKeyState(0x66, true);
+                else if (step == 2) machine.SetKeyState(key, true);
+                else if (step == 4) machine.SetKeyState(key, false);
+                else if (step == 6) machine.SetKeyState(0x66, false);
+                step = step == 6 ? -1 : step + 1;
+                return;
+            }
+            if (Mode != 232 || FailedWrites == 0) { seen = FailedWrites; quiet = 0; return; }
+            if (FailedWrites != seen) { seen = FailedWrites; quiet = 0; return; }
+            if (++quiet < 100) return;
+            quiet = 0; Answers++;
+            if (retry) Mode = 228;
+            step = 0;
+        }
+    }
+
+    // While every write fails and a commit has failed, the volume stays
+    // readable (existing and accepted files) and recovers once the device
+    // works (SfsDegradedProbe). No 1.279 arm: it retries the failing write
+    // indefinitely and never completes the probe.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsStaysReadableWhileWritesFail(string media)
+    {
+        var root = SfsReference.Root("degraded", media);
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        var results = new Dictionary<string, uint[]>();
+        foreach (var (arm, handler) in new[] { ("copper", SfsReference.Candidate(media)) })
+        {
+            var device = new FailingDevice { RootOffset = -1 };
+            await Run(root, media, arm, handler, SfsReference.Media(media), true, "SfsDegradedProbe::" + SfsReference.Stem(media),
+                storage: device, observe: (mark, _, _, _, _) => { if (mark is >= 227 and <= 231) device.Mode = mark; });
+            results[arm] = ProbeData(root, arm).Take(10).ToArray();
+            output.WriteLine($"{media} {arm} (failed {device.FailedWrites} writes): " + string.Join(",", results[arm]));
+        }
+        var copper = results["copper"];
+        // A write the device refuses is either accepted (and readable now and
+        // after recovery) or refused with the device error and never appears.
+        var accepted = copper[1] == 1;
+        Assert.True(accepted || (copper[1] & 0xFFFF) == 20, string.Join(",", copper));
+        Assert.True(copper[0] == 1 && copper[2] == 1 && copper[4] == 1 && (accepted ? copper[3] == 1 : (copper[3] & 0xFFFF) == 205), string.Join(",", copper));
+        Assert.True(copper[7] == 1 && copper[9] == 1 && (accepted ? copper[8] == 1 : (copper[8] & 0xFFFF) == 205), string.Join(",", copper));
+    }
+
     // 227: every write fails. 228: healthy. 229: the next write fails once.
     // 230: every read fails. 231: every write except to the root fails.
     private sealed class FailingDevice : WritableHook
@@ -78,6 +214,9 @@ public static class DeviceErrorProbe
     public static int CopperFfs() => Run(false, 1);
     public static int RomOfs() => Run(true, 0);
     public static int CopperOfs() => Run(false, 0);
+    // SFS arms: the loaded HANDLER is SmartFilesystem 1.279 or the candidate.
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2() => Run(false, 3);
 
     private static int Run(bool rom, uint kind)
     {
@@ -91,7 +230,7 @@ public static class DeviceErrorProbe
         if (control.IsNull || buffer.IsNull || info.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         void Put(int index, uint value) => APTR.WriteUInt32(d, index * 4, value);

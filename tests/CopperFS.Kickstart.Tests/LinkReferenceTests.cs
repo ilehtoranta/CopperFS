@@ -120,8 +120,15 @@ public static class LinkProbe
     public static int CopperDeleteLink() => Run(false, 3);
     public static int RomDirLink() => Run(true, 4);
     public static int CopperDirLink() => Run(false, 4);
+    // SFS arms: the loaded HANDLER is SmartFilesystem 1.279 or the candidate.
+    public static int SfsCreate() => Run(false, 0, 2);
+    public static int Sfs2Create() => Run(false, 0, 3);     public static int SfsInspect() => Run(false, 1, 2);
+    public static int Sfs2Inspect() => Run(false, 1, 3);     public static int SfsDeleteOriginal() => Run(false, 2, 2);
+    public static int Sfs2DeleteOriginal() => Run(false, 2, 3);     public static int SfsDeleteLink() => Run(false, 3, 2);
+    public static int Sfs2DeleteLink() => Run(false, 3, 3);     public static int SfsDirLink() => Run(false, 4, 2);
+    public static int Sfs2DirLink() => Run(false, 4, 3);
 
-    private static int Run(bool rom, int phase)
+    private static int Run(bool rom, int phase, uint kind = 1)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -133,7 +140,7 @@ public static class LinkProbe
         if (control.IsNull || buffer.IsNull || fib.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         if (phase == 0) Create(d, buffer);
@@ -258,6 +265,8 @@ public static class LinkProbe
         var through = DOS.Lock("SEQ0:SL/x", DOS.LockMode.Shared);
         Put(d, 24, through.HasValue ? 1u : 0u); if (!through.HasValue) Error(d, 25);
         if (through.HasValue) DOS.UnLock(through.Value);
+        // Reading through a soft link follows it to A's contents.
+        ReadBack(d, 26, "SEQ0:SL", buffer);
     }
 
     private static void DeleteOriginal(APTR d, APTR buffer, APTR fib)

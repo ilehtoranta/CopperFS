@@ -34,8 +34,9 @@ public static class NativeSfsStandaloneHandler
 #endif
         if (state.IsNull)
         { Reply(message, packet, port, 0, DOS.Error.DiskNotValidated); global::Amiga.Exec.CloseLibrary(dosBase); return 20; }
-        if (ffs ? APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset) is < 0x444F5300 or > 0x444F5307 :
-            APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset) is not (AmigaSmartFileSystemCore.DosType or NativeSfs2Bridge.DosType))
+        var dosType = APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset);
+        if (ffs ? dosType is < 0x444F5300 or > 0x444F5307 :
+            dosType is not (0 or AmigaSmartFileSystemCore.DosType or NativeSfs2Bridge.DosType))
         {
             NativeAmigaFileSystem.Destroy(state);
             Reply(message, packet, port, 0, DOS.Error.ObjectWrongType);
@@ -44,6 +45,18 @@ public static class NativeSfsStandaloneHandler
         }
 
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.PortOffset, port.Raw);
+        var device = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset) << 2); // dp_Arg3, DosList BPTR
+        if (dosType == 0)
+        {
+            // An unformatted partition: no volume until a Format and uninhibit
+            // mount one; lookups see no DOS disk meanwhile (SmartFilesystem 1.279).
+            NativeAmigaFileSystem.MarkNoVolume(state);
+            if (device.IsNotNull) APTR.WriteUInt32(device, 8, port.Raw);
+            Reply(message, packet, port, -1, DOS.Error.None);
+            var idle = NativeAmigaFileSystem.Run(state);
+            global::Amiga.Exec.CloseLibrary(dosBase);
+            return idle;
+        }
         var name = APTR.FromPointer(global::Amiga.Exec.AllocMem(108, global::Amiga.Exec.MemoryFlags.Public));
         if (name.IsNull)
         {
@@ -66,7 +79,6 @@ public static class NativeSfsStandaloneHandler
         NativeAmigaFileSystem.CopyVolumeDate(state, volume);
         APTR.WriteUInt32(volume, 32, APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset));
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.VolumeOffset, volume.Raw);
-        var device = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset) << 2); // dp_Arg3, DosList BPTR
         if (device.IsNotNull) APTR.WriteUInt32(device, 8, port.Raw);
         Reply(message, packet, port, -1, DOS.Error.None);
         // GetDeviceProc holds the DOS list lock until ACTION_STARTUP replies.

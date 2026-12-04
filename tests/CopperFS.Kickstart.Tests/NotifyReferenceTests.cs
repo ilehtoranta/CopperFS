@@ -44,6 +44,8 @@ public static class NotifyProbe
     internal const int Steps = 11;
     public static int Rom() => Run(true);
     public static int Copper() => Run(false);
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2() => Run(false, 3);
 
     private static void Request(APTR request, CString name, APTR task, int signal)
     {
@@ -62,7 +64,7 @@ public static class NotifyProbe
         DOS.Close(file.Value);
     }
 
-    private static int Run(bool rom)
+    private static int Run(bool rom, uint kind = 1)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -74,7 +76,7 @@ public static class NotifyProbe
         if (control.IsNull || requests.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         var directory = DOS.CreateDir("SEQ0:N");

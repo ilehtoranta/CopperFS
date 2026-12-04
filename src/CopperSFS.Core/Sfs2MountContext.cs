@@ -127,6 +127,7 @@ public static class Sfs2MountContext
         work.BitmapBase = p.ReadUInt32(root, 96); work.AdminContainer = p.ReadUInt32(root, 100);
         work.RootContainer = p.ReadUInt32(root, 104); work.ExtentRoot = p.ReadUInt32(root, 108);
         work.NodeRoot = p.ReadUInt32(root, 112); work.CaseSensitive = (p.ReadUInt8(root, 20) & 128) != 0;
+        work.Recycling = (p.ReadUInt8(root, 20) & 64) != 0;
         return true;
     }
 

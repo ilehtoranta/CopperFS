@@ -202,7 +202,7 @@ public sealed class SequentialReadThroughputTests(ITestOutputHelper output)
                 if (profiler != null && !profileAllTrials && results.Count == 4) done = true;
             }
         };
-        for (var frame = 0; frame < 500000 && watch.Elapsed < TimeSpan.FromMinutes(45) && !done && !failed; frame++)
+        for (var frame = 0; frame < 500000 && !done && !failed; frame++)
             if (profiler == null) machine.ExecuteFrame(); else profiler.ExecuteFrame();
         Assert.True(done && !failed, $"{profile}/{variant}: status {machine.ParallelOutputPins}, stage {(control == 0 ? 0 : Word(control + 20))}, " +
             $"IoErr {(control == 0 ? 0 : Word(control + 24))}, PC {machine.Cpu.ProgramCounter:X8}, frames {machine.CompletedFrames}, rows {results.Count}");

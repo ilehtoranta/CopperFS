@@ -37,6 +37,11 @@ public static class LockProbe
 {
     public static int Rom() => Run(true);
     public static int Copper() => Run(false);
+    // SFS arms: Setup makes the FFS fixture's Data/Payload and S on SFS media.
+    public static int SfsSetup() => Run(false, 2, true);
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2Setup() => Run(false, 3, true);
+    public static int Sfs2() => Run(false, 3);
 
     private static void Put(APTR d, int index, uint value) => APTR.WriteUInt32(d, index * 4, value);
     private static void Error(APTR d, int index) => Put(d, index, unchecked((uint)DOS.IoErr()));
@@ -65,7 +70,7 @@ public static class LockProbe
         if (r == 0) Error(d, index + 1); else DOS.Rename(to, from);
     }
 
-    private static int Run(bool rom)
+    private static int Run(bool rom, uint kind = 1, bool setupOnly = false)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -75,9 +80,18 @@ public static class LockProbe
         if (control.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
+        if (setupOnly)
+        {
+            var data = DOS.CreateDir("SEQ0:Data"); if (data.HasValue) DOS.UnLock(data.Value);
+            var scripts = DOS.CreateDir("SEQ0:S"); if (scripts.HasValue) DOS.UnLock(scripts.Value);
+            var payload = DOS.Open("SEQ0:Data/Payload", DOS.FileMode.NewFile);
+            if (payload.HasValue) { DOS.Write(payload.Value, control, 100); DOS.Close(payload.Value); }
+        }
+        else
+        {
 
         // MODE_READWRITE against a second MODE_READWRITE, MODE_OLDFILE and a shared lock.
         var rw = Opened(d, 0, DOS.Open("SEQ0:Data/Payload", DOS.FileMode.ReadWrite));
@@ -138,6 +152,7 @@ public static class LockProbe
         var locked = DOS.Lock("SEQ0:Data/Payload", DOS.LockMode.Exclusive);
         { var r = DOS.DeleteFile("SEQ0:Data/Payload"); Put(d, 30, unchecked((uint)r)); if (r == 0) Error(d, 31); }
         if (locked.HasValue) DOS.UnLock(locked.Value);
+        }
 
         for (var attempt = 0; attempt < 50; attempt++)
         {

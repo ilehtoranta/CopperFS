@@ -273,11 +273,13 @@ public sealed class Sfs2WriteTests(ITestOutputHelper output)
         output.WriteLine($"SFS2 {scenario} redo={redo}: {checkedImages} exhaustive mutation crash/failure image checks.");
     }
 
+    [Sfs2ReferenceFact]
+    public void CheckerAcceptsOriginalSfs2Image() =>
+        Inspect(File.ReadAllBytes(Environment.GetEnvironmentVariable("COPPERSFS_SFS2_REFERENCE_IMAGE")!), reserved: 2);
+
     [Fact]
-    public void CheckerAcceptsOriginalSfs2AndRejectsWrongChecksumAndNodePointerWidth()
+    public void CheckerRejectsWrongChecksumAndNodePointerWidth()
     {
-        var path = Environment.GetEnvironmentVariable("COPPERSFS_SFS2_REFERENCE_IMAGE");
-        if (path is not null) Inspect(File.ReadAllBytes(path), reserved: 2);
         var (image, _) = Seed(); image[2 * 512 + 5] ^= 1;
         Assert.Throws<InvalidDataException>(() => Inspect(image));
         var disk = new StudyDisk(Empty(), 512);

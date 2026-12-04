@@ -53,7 +53,11 @@ public static partial class NativeAmigaFileSystem
     // The device's io_Error from this packet's failed transfer, and whether
     // the root may be invalid and needs the validator once the device works.
     internal const int FfsDeviceError = FfsSoftKey + 4, FfsNeedsValidation = FfsDeviceError + 4;
-    private const uint MountStateBytes = FfsNeedsValidation + 4;
+    // The packet sender's pr_WindowPtr while a packet is dispatched (see
+    // DeviceErrorRequester), and whether one is being dispatched.
+    internal const int RequesterWindowOffset = FfsNeedsValidation + 4, RequesterArmedOffset = RequesterWindowOffset + 4;
+    private const uint MountStateBytes = RequesterArmedOffset + 4;
+    internal const int SmartNowOffset = FfsNow;
 #if COPPERFS_FFS_INDEX64
     internal const uint FfsIndexBytes = 64 * 1024;
 #elif COPPERFS_FFS_INDEX1024
@@ -62,7 +66,17 @@ public static partial class NativeAmigaFileSystem
     internal const uint FfsIndexBytes = 256 * 1024;
 #endif
 #else
-    private const uint MountStateBytes = BaseStateBytes;
+    // A DateStamp the handler fills before each SFS mutation, and the
+    // device's io_Error from the last failed transfer (bit 8: a read). It
+    // stays until a write (or, for a read error, any transfer) succeeds, so
+    // every packet that fails because of that fault reports it.
+    internal const int SmartNowOffset = (int)BaseStateBytes, SmartDeviceError = SmartNowOffset + 12;
+    // Consecutive failed commits or recoveries; see RecoveryAttemptLimit.
+    internal const int SmartRecoveryFailures = SmartDeviceError + 4;
+    internal const int RequesterWindowOffset = SmartRecoveryFailures + 4, RequesterArmedOffset = RequesterWindowOffset + 4;
+    // Set by ACTION_FORMAT; the next successful remount republishes the volume.
+    internal const int SmartFormattedOffset = RequesterArmedOffset + 4;
+    private const uint MountStateBytes = BaseStateBytes + 32;
 #endif
 #if COPPERFS_AUTOTRIM
 #if COPPERFS_FFS_HANDLER
@@ -250,6 +264,7 @@ public static partial class NativeAmigaFileSystem
 #else
     private const bool SpecializeFormat = false, FormatIsSmart = false;
 #endif
+    internal static bool SmartVolume(APTR state) => SpecializeFormat ? FormatIsSmart : Smart(state);
     private static bool Smart(APTR state) =>
 #if COPPERFS_DD_FLOPPY_ONLY
         false;
@@ -269,6 +284,12 @@ public static partial class NativeAmigaFileSystem
         DosPacketAction.SetFileSize or DosPacketAction.DeleteObject or DosPacketAction.RenameObject or
         DosPacketAction.CreateDirectory or DosPacketAction.SetProtection or
         DosPacketAction.SetComment or DosPacketAction.SetDate or (DosPacketAction)DosNativeExtendedPacketAction.SetFileSize64;
+    private static bool SmartReadOnly(DosPacketAction action) => action is
+        DosPacketAction.LocateObject or DosPacketAction.FindInput or DosPacketAction.Read or DosPacketAction.Seek or
+        DosPacketAction.ExamineObject or DosPacketAction.ExamineNext or DosPacketAction.ExamineFileHandle or
+        DosPacketAction.CopyDirectory or DosPacketAction.Parent or DosPacketAction.ParentFileHandle or
+        DosPacketAction.CopyDirectoryFromFileHandle or DosPacketAction.SameLock or DosPacketAction.Info or DosPacketAction.DiskInfo or
+        DosPacketAction.ReadLink;
     private static bool SmartMediaAccess(DosPacketAction action) => action is not
         (DosPacketAction.End or DosPacketAction.FreeLock or DosPacketAction.RemoveNotify or
          DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or DosPacketAction.DiskType or
@@ -495,6 +516,14 @@ public static partial class NativeAmigaFileSystem
                 if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 &&
                     APTR.ReadUInt32(s, NativeFileSystemStateCodec.DosTypeOffset) == 0)
                 { ReleaseSmart(s); APTR.WriteUInt32(s, NativeFileSystemStateCodec.DosTypeOffset, 0); return s; }
+#elif COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+                // Like SmartFilesystem 1.279, stay on a readable partition with no
+                // SFS root (an unformatted one) so DOS can Format it. Nothing was
+                // allocated before the root check failed.
+                if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 &&
+                    APTR.ReadUInt32(s, NativeFileSystemStateCodec.DosTypeOffset) == 0 &&
+                    APTR.ReadUInt32(s, NativeFileSystemStateCodec.JournalScratchOffset) == 0)
+                    return s;
 #endif
                 Destroy(s); return APTR.Null;
             }
@@ -1002,6 +1031,42 @@ public static partial class NativeAmigaFileSystem
             1u << APTR.ReadUInt8(port, ExecLayout.MsgPort.SignalBit));
     }
 #endif
+#if COPPERSTART_SFS_STANDALONE
+    // While a packet is dispatched, a persistent device error may show the
+    // requester in the sender's window, as Kickstart FFS does: a sender whose
+    // pr_WindowPtr is -1 gets no requester. Timer commits and mounts have no
+    // waiting caller and never show one.
+    private static void ArmRequester(APTR state, APTR packet)
+    {
+        var reply = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.PortOffset));
+        var task = reply.IsNull ? APTR.Null : APTR.FromPointer(APTR.ReadUInt32(reply, ExecLayout.MsgPort.SignalTask));
+        // NT_PROCESS (13) has pr_WindowPtr at 184; a plain task uses the default screen.
+        var window = task.IsNotNull && APTR.ReadUInt8(task, ExecLayout.Node.Type) == 13 ? APTR.ReadUInt32(task, 184) : 0u;
+        APTR.WriteUInt32(state, RequesterWindowOffset, window);
+        APTR.WriteUInt32(state, RequesterArmedOffset, 1);
+    }
+
+    // "Volume <name> has a read/write error" with Retry and Cancel. True
+    // when the user chose Retry.
+    internal static bool DeviceErrorRequester(APTR state)
+    {
+        if (APTR.ReadUInt32(state, RequesterArmedOffset) == 0) return false;
+        var window = APTR.ReadUInt32(state, RequesterWindowOffset);
+        var volume = APTR.ReadUInt32(state, NativeFileSystemStateCodec.VolumeOffset);
+        if (window == uint.MaxValue || volume == 0) return false;
+        var self = global::Amiga.Exec.FindTask(CString.FromPointer(0));
+        var saved = APTR.ReadUInt32(self, 184);
+        APTR.WriteUInt32(self, 184, window);
+        const int reportVolume = 2; // REPORT_VOLUME: arg1 is the volume node
+        var cancel = global::Amiga.DOS.ErrorReport((DOS.Error)AbortDiskError, reportVolume, volume, 0);
+        APTR.WriteUInt32(self, 184, saved);
+        return cancel == 0;
+    }
+    private const int AbortDiskError = 296; // ABORT_DISK_ERROR
+#else
+    internal static bool DeviceErrorRequester(APTR state) => false;
+#endif
+
     public static uint Run(APTR state)
     {
         var task = global::Amiga.Exec.FindTask(CString.FromPointer(0));
@@ -1151,7 +1216,21 @@ public static partial class NativeAmigaFileSystem
             var packet = APTR.FromPointer(APTR.ReadUInt32(message, NativeExecFieldCodec.NodeNameOffset));
             if (packet.IsNull) continue;
             var replyPort = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.PortOffset));
+#if COPPERSTART_SFS_STANDALONE
+            ArmRequester(state, packet);
+#endif
             Dispatch(state, packet);
+#if COPPERSTART_SFS_STANDALONE
+            APTR.WriteUInt32(state, RequesterArmedOffset, 0);
+#endif
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+            // A packet that fails because of an unresolved device fault reports
+            // the device's own error rather than "not validated", whether the
+            // fault happened in this packet or in an earlier (timer) commit.
+            var deviceError = APTR.ReadUInt32(state, SmartDeviceError) & 0xFF;
+            if (deviceError != 0 && APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) == (uint)DOS.Error.DiskNotValidated)
+                APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, deviceError);
+#endif
 #if COPPERFS_AUTOTRIM
             if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Result2Offset) == (uint)DOS.Error.DiskNotValidated)
                 NativeAutomaticTrim.Suspend(state);
@@ -1247,7 +1326,13 @@ public static partial class NativeAmigaFileSystem
         if (action is not (DosPacketAction.Inhibit or DosPacketAction.Format or DosPacketAction.End or DosPacketAction.FreeLock))
             TryValidate(state);
         APTR.WriteUInt32(state, FfsDeviceError, 0);
+#if COPPERSTART_SFS_STANDALONE
+        ArmRequester(state, packet);
+#endif
         Dispatch(state, packet);
+#if COPPERSTART_SFS_STANDALONE
+        APTR.WriteUInt32(state, RequesterArmedOffset, 0);
+#endif
         var deviceError = APTR.ReadUInt32(state, FfsDeviceError);
         if (deviceError != 0)
         {
@@ -1618,7 +1703,24 @@ public static partial class NativeAmigaFileSystem
         work.Buffered = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartWriteBufferOffset));
         work.JournalCursor = APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartJournalCursorOffset);
         work.AllocationCursor = APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartAllocationCursorOffset);
+#if COPPERSTART_SFS_STANDALONE
+        // SmartFilesystem 1.279 dates new objects and the directories it changes.
+        var now = APTR.FromPointer(state.Raw + SmartNowOffset);
+        global::Amiga.DOS.DateStamp(now);
+        work.StampTime = true;
+        work.Now = APTR.ReadUInt32(now, 0) * 86400 + APTR.ReadUInt32(now, 4) * 60 + APTR.ReadUInt32(now, 8) / 50;
+#endif
     }
+
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+    // SmartFilesystem 1.279 dates a file when a handle that changed it closes.
+    private static void StampClosedSmartFile(APTR state, uint key)
+    {
+        InitializeSmartWriteWork(state, out var w);
+        var r = new AmigaSmartFileSystemWriteCore.Request { Node = key, Buffer = APTR.FromPointer(state.Raw + SmartNowOffset) };
+        NativeSfsExtension.SetMetadata(state, ref w, ref r, DosPacketAction.SetDate);
+    }
+#endif
 
     internal static bool HasBufferedWrites(APTR state)
     {
@@ -1645,8 +1747,29 @@ public static partial class NativeAmigaFileSystem
         InitializeSmartWriteWork(state, out var work);
         var success = NativeSfsExtension.Flush(state, ref work);
         if (!success) APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset, 1);
+        CountRecovery(state, success);
         return success;
     }
+
+    // After this many consecutive failed commits or recoveries the volume is
+    // treated as needing repair: mutations fail at once with the device's
+    // error, reads use the retained view, ACTION_FLUSH and the write timer
+    // keep retrying, and Inhibit may hand the volume to another handler.
+    internal const uint RecoveryAttemptLimit = 3;
+    private static void CountRecovery(APTR state, bool success)
+    {
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+        var failures = APTR.ReadUInt32(state, SmartRecoveryFailures);
+        APTR.WriteUInt32(state, SmartRecoveryFailures, success ? 0 : failures + 1);
+        if (success) APTR.WriteUInt32(state, SmartDeviceError, 0);
+#endif
+    }
+    private static bool NeedsRepair(APTR state) =>
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+        APTR.ReadUInt32(state, SmartRecoveryFailures) >= RecoveryAttemptLimit;
+#else
+        false;
+#endif
 
 #if COPPERFS_FFS_HANDLER && COPPERFS_NATIVE_FFS_READAHEAD
     internal static void OpenClassicTimer(APTR state, APTR port)
@@ -1886,7 +2009,7 @@ public static partial class NativeAmigaFileSystem
         { error = DOS.Error.InvalidLock; return 0; }
         if (p.WriteProtected()) { error = DOS.Error.DiskWriteProtected; return 0; }
         var found = NativeSfsExtension.ResolveInformation(state, name.Directory, name.Name, name.Length,
-            out var size, out var directory, out _, out error);
+            out var size, out var directory, out _, out error, followLinks: true);
         var changed = found == 0 || action == DosPacketAction.FindOutput;
         if (found == 0)
         {
@@ -1898,7 +2021,9 @@ public static partial class NativeAmigaFileSystem
         }
         else
         {
-            if (InUse(state, found, true)) { error = DOS.Error.ObjectInUse; return 0; }
+            // SmartFilesystem 1.279 shares MODE_READWRITE with other opens and
+            // shared locks; MODE_NEWFILE needs the file unused.
+            if (InUse(state, found, action != DosPacketAction.FindUpdate)) { error = DOS.Error.ObjectInUse; return 0; }
             if (directory) { error = DOS.Error.ObjectWrongType; return 0; }
             if (action == DosPacketAction.FindOutput)
             {
@@ -1909,7 +2034,7 @@ public static partial class NativeAmigaFileSystem
                 size = 0;
             }
         }
-        var obj = NewObject(state, found, size, true, 1);
+        var obj = NewObject(state, found, size, true, action == DosPacketAction.FindUpdate ? 0 : 1);
         if (obj.IsNull) { error = DOS.Error.NoFreeStore; return 0; }
         APTR.WriteUInt32(handle, NativeDosFileHandleFieldCodec.PortOffset, APTR.ReadUInt32(state, NativeFileSystemStateCodec.PortOffset)); APTR.WriteUInt32(handle, NativeDosFileHandleFieldCodec.Argument1Offset, obj.Raw);
         if (changed) p.WriteUInt32(obj, 40, 1);
@@ -1927,7 +2052,8 @@ public static partial class NativeAmigaFileSystem
             var request = new AmigaSmartFileSystemWriteCore.Request
             { Directory = name.Directory, Name = name.Name, Length = name.Length };
             if (!NativeSfsExtension.Create(state, ref w, ref request, true)) { error = w.Error; return 0; }
-            var obj = NewObject(state, request.Node, 0, false, -2);
+            // CreateDir returns an exclusive lock, as in SmartFilesystem 1.279.
+            var obj = NewObject(state, request.Node, 0, false, -1);
             if (obj.IsNull) { error = DOS.Error.NoFreeStore; return 0; }
             NativeFileSystemNotifications.Changed(state, request.Node);
             return unchecked((int)((obj.Raw + 20) >> 2));
@@ -1935,7 +2061,9 @@ public static partial class NativeAmigaFileSystem
         var found = NativeSfsExtension.ResolveInformation(state, name.Directory, name.Name, name.Length,
             out _, out _, out var oldParent, out error);
         if (found == 0) return 0;
-        if (InUse(state, found, true)) { error = DOS.Error.ObjectInUse; return 0; }
+        // SmartFilesystem 1.279 renames locked and open objects, even under an
+        // exclusive lock; delete needs the object unused.
+        if (action != DosPacketAction.RenameObject && InUse(state, found, true)) { error = DOS.Error.ObjectInUse; return 0; }
         bool success;
         if (action == DosPacketAction.RenameObject)
         {
@@ -2106,6 +2234,29 @@ public static partial class NativeAmigaFileSystem
         NativeFileSystemNotifications.Changed(state, r.Header);
         return -1;
     }
+
+#if !COPPERSTART_FFS_ONLY
+    // ACTION_MAKE_LINK on SFS: SmartFilesystem 1.279 makes soft links only;
+    // a hard link request is refused with ERROR_ACTION_NOT_KNOWN as it is there.
+    private static int SmartMakeLinkPacket(APTR state, APTR packet, out DOS.Error error)
+    {
+        var p = new NativeFileSystemPlatform(state); InitializeSmartWriteWork(state, out var w); var name = new AmigaFfsWriteCore.Request();
+        error = DOS.Error.None;
+        if (APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset) == 0) { error = DOS.Error.ActionNotKnown; return 0; }
+        if (!PacketName(state, APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument1Offset),
+            APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset), ref name)) { error = DOS.Error.InvalidLock; return 0; }
+        if (p.WriteProtected()) { error = DOS.Error.DiskWriteProtected; return 0; }
+        var target = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset));
+        uint length = 0;
+        while (length < 256 && p.IsMapped(APTR.FromPointer(target.Raw + length), 1) && APTR.ReadUInt8(target, (int)length) != 0) length++;
+        if (length == 0 || length == 256) { error = DOS.Error.BadNumber; return 0; }
+        var request = new AmigaSmartFileSystemWriteCore.Request
+        { Directory = name.Directory, Name = name.Name, Length = name.Length, LinkTarget = target, LinkLength = length };
+        if (!NativeSfsExtension.Create(state, ref w, ref request, false)) { error = w.Error; return 0; }
+        NativeFileSystemNotifications.Changed(state, request.Node);
+        return -1;
+    }
+#endif
 
     // Packets that update the root themselves publish any open group first.
     private static bool FinishOpenGroup(APTR state, out DOS.Error error)
@@ -2301,14 +2452,48 @@ public static partial class NativeAmigaFileSystem
         PurgeClassicCache(state);
         if (!formatted) return 0;
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.DosTypeOffset, type);
-        if (p.ReadBlock(p.Geometry.RootBlock, Metadata(state))) ReplaceClassicVolume(state, type);
+        if (p.ReadBlock(p.Geometry.RootBlock, Metadata(state))) ReplaceVolume(state, type);
         error = DOS.Error.None;
         return -1;
     }
+#endif
 
+#if COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+    // ACTION_FORMAT (dp_Arg1 BSTR volume name, dp_Arg2 DOS type), as
+    // SmartFilesystem 1.279 answers it: 202 unless the volume is inhibited,
+    // then a quick format (with .recycled on SFS\0). Held locks do not block
+    // it. The uninhibit mounts the new filesystem and publishes the volume.
+    private static int FormatSmart(APTR state, uint nameBptr, uint type, out DOS.Error error)
+    {
+        var p = new NativeFileSystemPlatform(state);
+        if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset) is 0 or NoVolume) { error = DOS.Error.ObjectInUse; return 0; }
+        error = DOS.Error.InvalidComponentName;
+        var name = APTR.FromPointer(nameBptr << 2);
+        if (nameBptr == 0 || nameBptr > 0x3FFFFFFF || !p.IsMapped(name, 1)) return 0;
+        var length = (uint)APTR.ReadUInt8(name, 0);
+        name = APTR.FromPointer(name.Raw + 1);
+        if (!p.IsMapped(name, length)) return 0;
+        var supported = type == AmigaSmartFileSystemCore.DosType;
+#if COPPERSTART_NATIVE_SFS2
+        supported |= type == NativeSfs2Bridge.DosType;
+#endif
+        if (!supported || !AmigaSmartFileSystemFormatCore.CanFormat(p.Geometry, type)) { error = DOS.Error.BadNumber; return 0; }
+        var now = APTR.FromPointer(state.Raw + SmartNowOffset);
+        global::Amiga.DOS.DateStamp(now);
+        var seconds = unchecked(APTR.ReadUInt32(now, 0) * 86400 + APTR.ReadUInt32(now, 4) * 60 + APTR.ReadUInt32(now, 8) / 50);
+        if (!AmigaSmartFileSystemFormatCore.Format(ref p, type, name, length, seconds, Metadata(state), out error,
+            type == AmigaSmartFileSystemCore.DosType ? 64u : 0u)) return 0;
+        APTR.WriteUInt32(state, NativeFileSystemStateCodec.DosTypeOffset, type);
+        APTR.WriteUInt32(state, SmartFormattedOffset, 1);
+        error = DOS.Error.None;
+        return -1;
+    }
+#endif
+
+#if COPPERSTART_SFS_STANDALONE && !COPPERSTART_PACKED_EXTENSION
     // Publish the formatted volume under its new name and dates. The old node
     // is freed only when no lock or handle can still name it.
-    private static void ReplaceClassicVolume(APTR state, uint type)
+    private static void ReplaceVolume(APTR state, uint type)
     {
         var text = APTR.FromPointer(global::Amiga.Exec.AllocMem(108, global::Amiga.Exec.MemoryFlags.Public));
         if (text.IsNull) return;
@@ -2421,16 +2606,13 @@ public static partial class NativeAmigaFileSystem
         var request = new AmigaSmartFileSystemWriteCore.Request { Node = found, Position = value };
         if (action != DosPacketAction.SetProtection)
         {
-            request.Buffer = APTR.FromPointer(value << 2);
-            // ACTION_SET_DATE is documented with a BPTR. The Kickstart 3.1
-            // guest path used by the native comparison has also delivered an
-            // already-expanded pointer; accept it when the BPTR form is not
-            // in guest memory. The date data itself is checked by the core.
-            if (action == DosPacketAction.SetDate && !p.IsMapped(request.Buffer, 12) &&
-                p.IsMapped(APTR.FromPointer(value), 12))
-                request.Buffer = APTR.FromPointer(value);
+            // ACTION_SET_DATE's dp_Arg4 is a CPTR to the DateStamp (a BPTR
+            // guess wrote other RAM as the date when the stamp was in low chip
+            // memory); ACTION_SET_COMMENT's is a BSTR.
+            request.Buffer = action == DosPacketAction.SetDate ? APTR.FromPointer(value) : APTR.FromPointer(value << 2);
             if (action == DosPacketAction.SetComment)
             {
+                if (value > 0x3FFFFFFF || !p.IsMapped(request.Buffer, 1)) { error = DOS.Error.BadNumber; return 0; }
                 request.Length = p.ReadUInt8(request.Buffer);
                 request.Buffer = APTR.FromPointer(request.Buffer.Raw + 1);
             }
@@ -2642,17 +2824,20 @@ public static partial class NativeAmigaFileSystem
     private const DosPacketAction SfsTaggedFormat = (DosPacketAction)0xF00067;
 #endif
 
-    // While inhibited, Kickstart 3.1 FFS answers media packets without touching
-    // the disk: name lookups see no DOS disk (225) and existing locks and
-    // handles see no mounted volume (218). Release, inhibit and status
-    // packets still run. SFS keeps its own gate in the general dispatcher.
+    // While inhibited, Kickstart 3.1 FFS and SmartFilesystem 1.279 answer media
+    // packets without touching the disk: name lookups see no DOS disk (225) and
+    // existing locks and handles see no mounted volume (218), Info included.
+    // Release, inhibit and status packets still run, and DiskInfo reports
+    // ID_BUSY. The same gate holds after an uninhibit found no valid volume
+    // (NoVolume). The Full ROM's tagged SFS format packet also passes, so an
+    // inhibited FFS volume can be reformatted as SFS.
     private static bool RefuseInhibited(APTR state, APTR packet, DosPacketAction action)
     {
 #if COPPERSTART_FULL_FILESYSTEM_EXTENSION
         if (action == SfsTaggedFormat) return false;
 #endif
-        if ((SpecializeFormat ? FormatIsSmart : Smart(state)) || action is DosPacketAction.Inhibit or DosPacketAction.FreeLock or
-            DosPacketAction.End or DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or DosPacketAction.Info or
+        if (action is DosPacketAction.Inhibit or DosPacketAction.FreeLock or
+            DosPacketAction.End or DosPacketAction.IsFileSystem or DosPacketAction.CurrentVolume or
             DosPacketAction.DiskInfo or DosPacketAction.Flush or DosPacketAction.MoreCache or DosPacketAction.DiskType or
             DosPacketAction.RemoveNotify or DosPacketAction.Format) // Format is sent to an inhibited volume
             return false;
@@ -2788,10 +2973,15 @@ public static partial class NativeAmigaFileSystem
             var position = FilePosition(file); var node = APTR.ReadUInt32(file, 4);
 #if COPPERFS_SFS2_ORIGINAL_DATA_WRITES
             // The cleared handle tail owns the cursor without another allocation.
-            if (!NativeSfs2Bridge.WriteOriginalCached(state, node, position, buffer, bytes,
-                APTR.FromPointer(file.Raw + Sfs2FileWriteCursorOffset), out var count, out error)) return -1;
+            uint count;
+            // A full volume reclaims recycled files, oldest first, as 1.279 does.
+            while (!NativeSfs2Bridge.WriteOriginalCached(state, node, position, buffer, bytes,
+                APTR.FromPointer(file.Raw + Sfs2FileWriteCursorOffset), out count, out error))
+                if (error != DOS.Error.DiskFull || !NativeSfsExtension.PurgeRecycled(state)) return -1;
 #else
-            if (!NativeSfsExtension.WriteWide(state, node, position, buffer, bytes, out var count, out error)) return -1;
+            uint count;
+            while (!NativeSfsExtension.WriteWide(state, node, position, buffer, bytes, out count, out error))
+                if (error != DOS.Error.DiskFull || !NativeSfsExtension.PurgeRecycled(state)) return -1;
 #endif
             SetFilePosition(file, position + count);
             if (position + count > FileSize(file)) UpdateFileSizes(state, node, position + count);
@@ -3202,10 +3392,10 @@ public static partial class NativeAmigaFileSystem
 #endif
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
                         found = NativeSfsExtension.ResolveFileInformation(state, directory, APTR.FromPointer(name.Raw + 1), length,
-                            out foundSize, out foundDirectory, out _, out firstExtent, out error);
+                            out foundSize, out foundDirectory, out _, out firstExtent, out error, followLinks: true);
 #else
                         found = NativeSfsExtension.ResolveInformation(state, directory, APTR.FromPointer(name.Raw + 1), length,
-                            out foundSize, out foundDirectory, out _, out error);
+                            out foundSize, out foundDirectory, out _, out error, followLinks: true);
 #endif
                     if (found == 0) break;
                     if (input && foundDirectory)
@@ -3255,7 +3445,13 @@ public static partial class NativeAmigaFileSystem
                 var retired = Object(state, a, action == DosPacketAction.End);
                 if (retired.IsNull && a != 0) { error = DOS.Error.InvalidLock; break; }
                 var changedKey = retired.IsNotNull && action == DosPacketAction.End && APTR.ReadUInt32(retired, 40) != 0 ? APTR.ReadUInt32(retired, 4) : 0;
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+                if (changedKey != 0 && (SpecializeFormat ? FormatIsSmart : Smart(state))) StampClosedSmartFile(state, changedKey);
+#endif
 #if COPPERSTART_SFS_TRST_BUFFERED || COPPERSTART_SFS2_TRST_GROUPED
+                // DOS frees the handle whatever Close returns, so a failed
+                // commit still retires the object; the buffered file stays in
+                // the retained view for a later commit.
                 if (changedKey != 0 && (SpecializeFormat ? FormatIsSmart : Smart(state)) &&
 #if COPPERFS_SFS_GROUPED
                     !NativeSfsExtension.CanDeferClose(state) &&
@@ -3264,7 +3460,7 @@ public static partial class NativeAmigaFileSystem
                     !NativeSfs2Bridge.CanDeferClose(state) &&
 #endif
                     !FlushSmart(state))
-                { error = DOS.Error.DiskNotValidated; break; }
+                    error = DOS.Error.DiskNotValidated;
 #endif
                 if (retired.IsNotNull && action == DosPacketAction.End && (SpecializeFormat ? FormatIsSmart : Smart(state)) &&
                     APTR.ReadUInt32(state, SmartReservationsOffset) != 0)
@@ -3290,17 +3486,31 @@ public static partial class NativeAmigaFileSystem
 #endif
                 if (retired.IsNotNull) FreeObject(state, retired);
                 if (changedKey != 0) NativeFileSystemNotifications.Changed(state, changedKey);
-                result = -1;
+                result = error == DOS.Error.None ? -1 : 0;
                 break;
         }
         APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result1Offset, unchecked((uint)result));
         APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, (uint)error);
     }
 
+    // InhibitedOffset value while not inhibited but without a mounted volume:
+    // the last uninhibit found no valid root. The next inhibit/uninhibit retries.
+    private const uint NoVolume = 0x80000000;
+
+    // An unformatted partition at startup (standalone SFS).
+    internal static void MarkNoVolume(APTR state) =>
+        APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, NoVolume);
+
     private static int SetInhibited(ref NativeFileSystemPlatform p, APTR state, bool inhibit, out DOS.Error error)
     {
         // Kickstart FFS nests inhibits: only the matching last release remounts.
         var depth = APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset);
+        if (depth == NoVolume)
+        {
+            // Nothing is mounted, so there is nothing to flush or suspend.
+            if (inhibit) APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, 1);
+            error = DOS.Error.None; return -1;
+        }
         if (inhibit && depth != 0)
         {
             APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, depth + 1);
@@ -3327,7 +3537,14 @@ public static partial class NativeAmigaFileSystem
         InvalidateDirectoryCursors(state);
         if (inhibit)
         {
-            if (!((SpecializeFormat ? FormatIsSmart : Smart(state)) ? FlushSmart(state) : p.Flush())) { error = DOS.Error.DiskNotValidated; return 0; }
+            if (!((SpecializeFormat ? FormatIsSmart : Smart(state)) ? FlushSmart(state) : p.Flush()))
+            {
+                // A volume whose device keeps failing is handed over anyway, as
+                // Kickstart FFS does, so a repair tool or another handler can
+                // take it: buffered changes that never reached the disk are
+                // dropped, and the next mount recovers what the disk holds.
+                if (!NeedsRepair(state) || !NativeSfsExtension.DropPendingWrites(state)) { error = DOS.Error.DiskNotValidated; return 0; }
+            }
 #if COPPERFS_SFS2_OWNED
             NativeSfs2Bridge.Suspend(state);
 #endif
@@ -3346,6 +3563,16 @@ public static partial class NativeAmigaFileSystem
                 cachedBlock = APTR.FromPointer(APTR.ReadUInt32(cachedBlock, 0));
             }
             bool mounted;
+#if COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+            // A partition that started unformatted has never been mounted:
+            // run the full startup mount on what Format (or a tool) wrote.
+            if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.JournalScratchOffset) == 0)
+            {
+                ReindexCache(state);
+                mounted = MountSmart(state);
+            }
+            else
+#endif
 #if COPPERSTART_SFS_STANDALONE && COPPERSTART_NATIVE_SFS2
             if (NativeSfs2Bridge.IsSfs2(state))
             {
@@ -3361,8 +3588,31 @@ public static partial class NativeAmigaFileSystem
                 mounted = (SpecializeFormat ? FormatIsSmart : Smart(state)) ? NativeSfsExtension.Mount(state) : AmigaDiskFileSystemCore.Mount(ref p, Metadata(state), out _);
             }
             if (!mounted)
-            { error = DOS.Error.DiskNotValidated; return 0; }
+            {
+                // Like Kickstart FFS and 1.279, the release succeeds and the
+                // volume reads as not a DOS disk until a later remount works.
+                APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, NoVolume);
+                return -1;
+            }
             APTR.WriteUInt32(state, NativeFileSystemStateCodec.InhibitedOffset, 0);
+#if COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+            // After a format, or on first mount of a blank partition, DOS
+            // needs the volume under its new name and creation date.
+            if (APTR.ReadUInt32(state, SmartFormattedOffset) != 0 ||
+                APTR.ReadUInt32(state, NativeFileSystemStateCodec.VolumeOffset) == 0)
+            {
+                APTR.WriteUInt32(state, SmartFormattedOffset, 0);
+                // Root block: creation date (16) and the root object container
+                // (104), which holds the volume name CopyVolumeName reads.
+                var metadata = Metadata(state);
+                if (p.ReadBlock(0, metadata))
+                {
+                    APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartCreationDateOffset, APTR.ReadUInt32(metadata, 16));
+                    if (p.ReadBlock(APTR.ReadUInt32(metadata, 104), metadata))
+                        ReplaceVolume(state, APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset));
+                }
+            }
+#endif
 #if COPPERFS_FFS_HANDLER
             APTR.WriteUInt32(state, FfsNeedsValidation, 1);
 #endif
@@ -3396,7 +3646,7 @@ public static partial class NativeAmigaFileSystem
         if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && SmartMutation(action)) InvalidateDirectoryCursors(state);
         if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset) != 0 &&
             SmartMediaAccess(action) && action is not
-                (DosPacketAction.Inhibit or DosPacketAction.Info or DosPacketAction.DiskInfo))
+                (DosPacketAction.Inhibit or DosPacketAction.Info or DosPacketAction.DiskInfo or DosPacketAction.Format))
         {
             APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result1Offset, action is DosPacketAction.Read or DosPacketAction.Write or
                 DosPacketAction.Seek or DosPacketAction.SetFileSize ? uint.MaxValue : 0);
@@ -3404,14 +3654,26 @@ public static partial class NativeAmigaFileSystem
             return;
         }
 #if COPPERSTART_NATIVE_SFS_WRITES
-        if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset) != 0 && SmartMediaAccess(action))
+        // Inhibit runs its own commit: a volume needing repair can then be
+        // handed over (SetInhibited).
+        if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset) != 0 &&
+            SmartMediaAccess(action) && action != DosPacketAction.Inhibit)
         {
 #if COPPERSTART_SFS_STANDALONE && COPPERSTART_NATIVE_SFS2
             var pathCache = APTR.FromPointer(APTR.ReadUInt32(state, SmartEnumerationCacheOffset));
             if (NativeSfs2Bridge.IsSfs2(state) && pathCache.IsNotNull) ClearSfs2Lookup(pathCache);
 #endif
             InitializeSmartWriteWork(state, out var recovery);
-            if (!NativeSfsExtension.Recover(state, ref recovery) || !p.Flush())
+            // Past the attempt limit only ACTION_FLUSH (and the timer) retry.
+            var attempt = !NeedsRepair(state) || action == DosPacketAction.Flush;
+            var recovered = attempt && NativeSfsExtension.Recover(state, ref recovery) && p.Flush();
+            if (attempt) CountRecovery(state, recovered);
+            // While the device refuses writes, a failed commit keeps its accepted
+            // view attached as the redo overlay, which is the complete logical
+            // volume. Packets that only read are served from it; mutations wait
+            // for a recovery that succeeds.
+            if (!recovered && p.RedoOverlay.IsNotNull && SmartReadOnly(action)) { }
+            else if (!recovered)
             {
                 APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result1Offset, action is DosPacketAction.Read or DosPacketAction.Write or
                     DosPacketAction.Seek or
@@ -3419,7 +3681,7 @@ public static partial class NativeAmigaFileSystem
                 APTR.WriteUInt32(packet, NativeDosPacketFieldCodec.Result2Offset, (uint)DOS.Error.DiskNotValidated);
                 return;
             }
-            APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset, 0);
+            else APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartRecoveryPendingOffset, 0);
         }
 #endif
         var a = APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument1Offset);
@@ -3491,7 +3753,11 @@ public static partial class NativeAmigaFileSystem
                 break;
 #else
             case DosPacketAction.MakeLink:
+#if !COPPERSTART_FFS_ONLY
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { result = SmartMakeLinkPacket(state, packet, out error); break; }
+#else
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
+#endif
                 result = MakeLinkPacket(state, packet, out error);
                 break;
             case DosPacketAction.RenameDisk:
@@ -3526,7 +3792,18 @@ public static partial class NativeAmigaFileSystem
             case DosPacketAction.ReadLink:
                 // dos.library sends this after a lookup reports ERROR_IS_SOFT_LINK.
                 // A zero lock names the volume root.
+#if !COPPERSTART_FFS_ONLY
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state)))
+                {
+                    if (a != 0 && key == 0) { result = -1; error = DOS.Error.InvalidLock; break; }
+                    result = AmigaSmartFileSystemReadOnlyCore.ReadLink(ref p, a == 0 ? AmigaSmartFileSystemCore.RootNode : key,
+                        APTR.FromPointer(b), APTR.FromPointer(c), unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset)),
+                        metadata, data, out error);
+                    break;
+                }
+#else
                 if ((SpecializeFormat ? FormatIsSmart : Smart(state))) { error = DOS.Error.ActionNotKnown; break; }
+#endif
                 if (a != 0 && key == 0) { result = -1; error = DOS.Error.InvalidLock; break; }
                 result = AmigaFfsReadLinkCore.Read(ref p, a == 0 ? RootKey(state) : key, APTR.FromPointer(b), APTR.FromPointer(c),
                     unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset)),
@@ -3755,6 +4032,30 @@ public static partial class NativeAmigaFileSystem
             case DosPacketAction.DiskInfo:
                 var info = APTR.FromPointer((action == DosPacketAction.Info ? b : a) << 2);
                 if (!p.IsMapped(info, 36)) { error = DOS.Error.BadNumber; break; }
+                var inhibitDepth = APTR.ReadUInt32(state, NativeFileSystemStateCodec.InhibitedOffset);
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && inhibitDepth == NoVolume)
+                {
+                    // 1.279 on a partition without an SFS root: ID_NOT_REALLY_DOS.
+                    p.Clear(info, 36);
+                    p.WriteUInt32(info, 8, 82);
+                    p.WriteUInt32(info, 20, p.BlockBytes);
+                    p.WriteUInt32(info, 24, 0x4E444F53); // ID_NOT_REALLY_DOS
+                    result = -1;
+                    break;
+                }
+                if ((SpecializeFormat ? FormatIsSmart : Smart(state)) && inhibitDepth != 0 && inhibitDepth != NoVolume)
+                {
+                    // SmartFilesystem 1.279 answers an inhibited DiskInfo without
+                    // the disk: ID_BUSY, validated, every block counted as used.
+                    p.Clear(info, 36);
+                    p.WriteUInt32(info, 8, 82);
+                    p.WriteUInt32(info, 12, p.BlockCount - p.ReservedBlocks - 1);
+                    p.WriteUInt32(info, 16, p.BlockCount - p.ReservedBlocks - 1);
+                    p.WriteUInt32(info, 20, p.BlockBytes);
+                    p.WriteUInt32(info, 24, 0x42555359); // ID_BUSY
+                    result = -1;
+                    break;
+                }
                 var counted = (SpecializeFormat ? FormatIsSmart : Smart(state))
                     ? NativeSfsExtension.CountUsed(state, out var smartUsed)
                     : ClassicUsed(state, ref p, out smartUsed);
@@ -3773,8 +4074,12 @@ public static partial class NativeAmigaFileSystem
                 p.WriteUInt32(info, 16, usedBlocks);
 #endif
                 p.WriteUInt32(info, 20, p.BlockBytes);
-                p.WriteUInt32(info, 24, APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset));
+                // SmartFilesystem 1.279 reports ID_DOS_DISK for SFS\0 and SFS\2.
+                p.WriteUInt32(info, 24, (SpecializeFormat ? FormatIsSmart : Smart(state)) ? 0x444F5300u :
+                    APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset));
                 p.WriteUInt32(info, 28, APTR.ReadUInt32(state, NativeFileSystemStateCodec.VolumeOffset) >> 2);
+                // Kickstart 3.1 FFS keeps the counts but reports ID_BUSY and no volume.
+                if (inhibitDepth != 0 && inhibitDepth != NoVolume) { p.WriteUInt32(info, 24, 0x42555359); p.WriteUInt32(info, 28, 0); }
                 result = -1;
                 break;
 #if COPPERFS_READ_ONLY_FLOPPY
@@ -3902,6 +4207,8 @@ public static partial class NativeAmigaFileSystem
             case DosPacketAction.Format:
 #if COPPERFS_FFS_HANDLER && COPPERSTART_SFS_STANDALONE && !COPPERSTART_PACKED_EXTENSION
                 result = FormatClassic(state, a, b, out error);
+#elif COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+                result = FormatSmart(state, a, b, out error);
 #else
                 error = DOS.Error.ActionNotKnown;
 #endif
@@ -3943,7 +4250,7 @@ public static partial class NativeAmigaFileSystem
 }
 
 public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
-#if COPPERSTART_FULL_FILESYSTEM_EXTENSION || (COPPERFS_FFS_HANDLER && COPPERSTART_SFS_STANDALONE && !COPPERSTART_PACKED_EXTENSION)
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION || (COPPERFS_FFS_HANDLER && COPPERSTART_SFS_STANDALONE && !COPPERSTART_PACKED_EXTENSION) || (COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY)
     IAmigaFormatFileSystemPlatform,
 #endif
     IAmigaFileSystemDevicePlatform,
@@ -4076,6 +4383,23 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
 #endif
     }
 
+    private const byte IoErrorNoCommand = unchecked((byte)-3); // IOERR_NOCMD
+
+    // A recorded SFS write error ends when a write (not just a flush)
+    // succeeds or a commit or recovery completes; a packet that succeeds
+    // despite a failed optional write does not end it. A read error also
+    // ends with a successful read; a
+    // read error also ends with a successful read.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TransferSucceeded(ushort command)
+    {
+#if COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER
+        var recorded = APTR.ReadUInt32(state, NativeAmigaFileSystem.SmartDeviceError);
+        if (recorded != 0 && (command is 3 or 25 || (recorded & 0x100) != 0 && command is 2 or 24))
+            APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartDeviceError, 0);
+#endif
+    }
+
     public bool Transfer(ushort command, ulong byteOffset, uint bytes, APTR buffer)
     {
         var request = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.RequestOffset));
@@ -4085,19 +4409,42 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoByteOffset, (uint)byteOffset);
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
         global::Amiga.Exec.DoIO(request);
-        if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
-#if COPPERFS_FFS_HANDLER
-        // Retry a failed write once, as Kickstart FFS rewrites a buffer whose
-        // write failed; a transient device error then goes unnoticed.
-        if (command is 3 or 25)
+        if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes)
+        { TransferSucceeded(command); return true; }
+        // A device without CMD_UPDATE writes through: nothing to flush.
+        if (command == 4 && APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == IoErrorNoCommand) return true;
+        return RetryFailedTransfer(request, command, (uint)(byteOffset >> 32), bytes);
+    }
+
+    // After a failed DoIO of the common request (Transfer and the direct
+    // 32-bit path). As Kickstart FFS does, rewrite a failed write once so a
+    // transient device error goes unnoticed. A persistent error then puts up
+    // the "has a read/write error" requester when the caller allows one;
+    // Retry repeats the transfer, Cancel records and reports the error.
+    private bool RetryFailedTransfer(APTR request, ushort command, uint highOffset, uint bytes)
+    {
+#if COPPERFS_FFS_HANDLER || COPPERSTART_SFS_STANDALONE
+        var retried = command is not (3 or 25);
+        while (true)
         {
-            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, (uint)(byteOffset >> 32));
+            if (retried && !NativeAmigaFileSystem.DeviceErrorRequester(state)) break;
+            retried = true;
+            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, highOffset);
             global::Amiga.Exec.DoIO(request);
-            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
+            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 && APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes)
+            { TransferSucceeded(command); return true; }
         }
+#endif
+#if COPPERFS_FFS_HANDLER
         RecordDeviceError(request);
         if (command is 2 or 3 or 24 or 25) FailFfsBlockIo();
         else ForgetFfsIndex();
+#elif COPPERSTART_SFS_STANDALONE
+        // Report the device's own io_Error (a short transfer counts as 20).
+        uint deviceError = APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset);
+        if (deviceError == 0 || deviceError > 127) deviceError = 20;
+        if (command is 2 or 24) deviceError |= 0x100;
+        APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartDeviceError, deviceError);
 #endif
 #if COPPERFS_AUTOTRIM
         NativeAutomaticTrim.TransportFailed(state);
@@ -4430,7 +4777,10 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         var request = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.RequestOffset));
         APTR.WriteUInt16(request, NativeExecFieldCodec.IoCommandOffset, 15);
         global::Amiga.Exec.DoIO(request);
-        return APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) != 0 || APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) != 0;
+        var protectError = APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset);
+        // A device that does not know TD_PROTSTATUS cannot report protection.
+        if (protectError == IoErrorNoCommand) return false;
+        return protectError != 0 || APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) != 0;
 #endif
     }
 #if COPPERSTART_NATIVE_SFS_WRITES && !COPPERSTART_FFS_ONLY
@@ -5289,22 +5639,9 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, 0);
         global::Amiga.Exec.DoIO(request);
         if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 &&
-            APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
-#if COPPERFS_FFS_HANDLER
-        if (command == 3)
-        {
-            APTR.WriteUInt32(request, NativeExecFieldCodec.IoActualOffset, 0);
-            global::Amiga.Exec.DoIO(request);
-            if (APTR.ReadUInt8(request, NativeExecFieldCodec.IoErrorOffset) == 0 &&
-                APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes) return true;
-        }
-        RecordDeviceError(request);
-        FailFfsBlockIo();
-#endif
-#if COPPERFS_AUTOTRIM
-        NativeAutomaticTrim.TransportFailed(state);
-#endif
-        return false;
+            APTR.ReadUInt32(request, NativeExecFieldCodec.IoActualOffset) == bytes)
+        { TransferSucceeded(command); return true; }
+        return RetryFailedTransfer(request, command, 0, bytes);
     }
 
     // Keep the split/bounce/TD64 path outside the common request's register
@@ -6344,7 +6681,7 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
     }
 
 
-#if COPPERSTART_FULL_FILESYSTEM_EXTENSION || (COPPERFS_FFS_HANDLER && COPPERSTART_SFS_STANDALONE && !COPPERSTART_PACKED_EXTENSION)
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION || (COPPERFS_FFS_HANDLER && COPPERSTART_SFS_STANDALONE && !COPPERSTART_PACKED_EXTENSION) || (COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY)
     public bool WriteFormatBlock(uint block, APTR source)
     {
         if (block >= BlockCount || WriteProtected()) return false;

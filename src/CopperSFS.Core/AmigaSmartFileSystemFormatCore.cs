@@ -109,11 +109,14 @@ public static class AmigaSmartFileSystemFormatCore
         error = DOS.Error.None; return true;
     }
 
+    /// <summary>Largest block size SmartFilesystem 1.279 and the reader accept.</summary>
+    public const uint MaxBlockBytes = 32768;
+
     public static bool CanFormat(AmigaVolumeGeometry g, uint dosType)
     {
         if (dosType is not (0x53465300 or 0x53465302) ||
             !AmigaVolumeGeometry.Create(g.BlockCount, g.BlockBytes, g.ReservedBlocks, out _) ||
-            g.BlockCount > 0x80000000 || g.ReservedBlocks > uint.MaxValue - 32) return false;
+            g.BlockBytes > MaxBlockBytes || g.BlockCount > 0x80000000 || g.ReservedBlocks > uint.MaxValue - 32) return false;
         var maps = (g.BlockCount - 1) / ((g.BlockBytes - 12) * 8) + 1;
         var bitmap = g.ReservedBlocks + 32;
         return maps < g.BlockCount && bitmap < g.BlockCount - maps - 1;

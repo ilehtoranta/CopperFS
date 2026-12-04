@@ -71,7 +71,7 @@ public static partial class AmigaSmartFileSystemCore
     private static APTR RootView<T>(ref T p, APTR scratch, uint blockCount, uint blockBytes)
         where T : struct, IAmigaFileSystemPlatform
     {
-        if (blockCount < 4 || blockBytes < 512) return APTR.Null;
+        if (blockCount < 4 || blockBytes < 512 || blockBytes > AmigaSmartFileSystemFormatCore.MaxBlockBytes) return APTR.Null;
         var buffer = View(ref p, 0, RootId, scratch, blockCount);
         var first = buffer.IsNotNull && p.ReadUInt16(buffer, 12) == 3 &&
             p.ReadUInt32(buffer, 48) == blockCount && p.ReadUInt32(buffer, 52) == blockBytes;
@@ -238,6 +238,9 @@ public static partial class AmigaSmartFileSystemCore
         return APTR.Null;
     }
 
+    /// <summary>Longest object name SmartFilesystem 1.279 stores (SFS and SFS2).</summary>
+    public const uint MaxNameLength = 107;
+
     public static bool Describe<T>(ref T p, uint node, APTR metadata, out uint size, out bool directory,
         out uint parent) where T : struct, IAmigaFileSystemPlatform
     {
@@ -303,18 +306,22 @@ public static partial class AmigaSmartFileSystemCore
             }
             var end = start;
             while (end < length && p.ReadUInt8(name, (int)end) != '/') end++;
-            if (end - start > 100) { error = DOS.Error.InvalidComponentName; return 0; }
+            // SmartFilesystem 1.279 keeps the first MaxNameLength characters of
+            // a longer component, both when it creates and when it looks up.
+            var compare = end - start > MaxNameLength ? start + MaxNameLength : end;
             view = record.IsNotNull ? record : ObjectViewFromRoots(ref p, directory, rootContainer, nodeRoot,
                 blockCount, blockBytes, metadata, out recordOffset);
             var at = recordOffset;
             if (view.IsNull) { error = DOS.Error.DiskNotValidated; return 0; }
-            if ((p.ReadUInt8(view, at + 24) & 128) == 0) { error = DOS.Error.ObjectWrongType; return 0; }
+            // dos.library follows a soft link through ACTION_READ_LINK.
+            var bits = p.ReadUInt8(view, at + 24);
+            if ((bits & 128) == 0) { error = (bits & 64) != 0 ? DOS.Error.IsSoftLink : DOS.Error.ObjectWrongType; return 0; }
             var next = p.ReadUInt32(view, at + 16);
             var matched = 0u;
             var hashTable = p.ReadUInt32(view, at + 12);
             if (hashTable != 0)
             {
-                matched = ResolveHashed(ref p, directory, nodeRoot, hashTable, name, start, end - start,
+                matched = ResolveHashed(ref p, directory, nodeRoot, hashTable, name, start, compare - start,
                     caseSensitive, blockCount, blockBytes, metadata, out error, out record, out recordOffset);
                 if (matched == 0) return 0;
                 directory = matched; start = end < length ? end + 1 : end;
@@ -336,13 +343,13 @@ public static partial class AmigaSmartFileSystemCore
                     if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following))
                     { error = DOS.Error.DiskNotValidated; return 0; }
                     var count = following - pos;
-                    var same = count >= 27 && following <= blockBytes && pos + 25 + end - start < blockBytes;
-                    for (var i = 0u; same && i < end - start; i++)
+                    var same = count >= 27 && following <= blockBytes && pos + 25 + compare - start < blockBytes;
+                    for (var i = 0u; same && i < compare - start; i++)
                     {
                         var a = p.ReadUInt8(name, (int)(start + i)); var b = p.ReadUInt8(view, pos + 25 + (int)i);
                         same = a == b || (!caseSensitive && Upper(a) == Upper(b));
                     }
-                    if (same && p.ReadUInt8(view, pos + 25 + (int)(end - start)) == 0)
+                    if (same && p.ReadUInt8(view, pos + 25 + (int)(compare - start)) == 0)
                     { matched = p.ReadUInt32(view, pos + 4); record = view; recordOffset = pos; break; }
                     pos = following;
                 }
@@ -635,35 +642,72 @@ public static partial class AmigaSmartFileSystemCore
         if ((p.ReadUInt8(view, at + 24) & 128) == 0) return DOS.Error.ObjectWrongType;
         var blockCount = p.BlockCount; var blockBytes = p.BlockBytes;
         var wanted = p.ReadUInt32(fib);
-        var next = p.ReadUInt32(view, at + 16);
+        var first = p.ReadUInt32(view, at + 16);
         var seen = wanted == directory;
-        for (var visited = 0u; next != 0 && visited < blockCount; visited++)
+        // Where the previous call found its entry. Deleting, renaming or
+        // recycling that entry removes its record; the scan then continues
+        // with the records that preceded it, as SmartFilesystem 1.279 does.
+        var hintContainer = seen ? 0u : p.ReadUInt32(fib, ResumeContainerOffset);
+        var hintOffset = p.ReadUInt32(fib, ResumeOffsetOffset);
+        var hintNext = p.ReadUInt32(fib, ResumeNextOffset);
+        for (var pass = 0; pass < 2; pass++)
         {
-            view = View(ref p, next, ObjectId, metadata, blockCount);
-            if (view.IsNull || p.ReadUInt32(view, 12) != directory) return DOS.Error.DiskNotValidated;
-            var candidate = 0u;
-            var candidateOffset = 0;
-            var foundWanted = false;
-            for (var pos = 24; pos + 27 <= blockBytes;)
+            var next = first;
+            for (var visited = 0u; next != 0 && visited < blockCount; visited++)
             {
-                if (p.ReadUInt8(view, pos + 25) == 0) break;
-                var node = p.ReadUInt32(view, pos + 4);
-                if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following)) return DOS.Error.DiskNotValidated;
-                if (node == wanted)
+                var current = next;
+                view = View(ref p, current, ObjectId, metadata, blockCount);
+                if (view.IsNull || p.ReadUInt32(view, 12) != directory) return DOS.Error.DiskNotValidated;
+                next = p.ReadUInt32(view, 16);
+                // The previous entry's container became empty and was unlinked.
+                if (!seen && hintContainer != 0 && current == hintNext) seen = true;
+                var resume = !seen && hintContainer != 0 && current == hintContainer;
+                var candidate = 0u;
+                var candidateOffset = 0;
+                var foundWanted = false;
+                for (var pos = 24; pos + 27 <= blockBytes;)
                 {
-                    foundWanted = true;
-                    break;
+                    if (p.ReadUInt8(view, pos + 25) == 0) break;
+                    var node = p.ReadUInt32(view, pos + 4);
+                    if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following)) return DOS.Error.DiskNotValidated;
+                    if (node == wanted) { foundWanted = true; break; }
+                    if (resume && pos >= hintOffset) break;
+                    if ((p.ReadUInt8(view, pos + 24) & 1) == 0) { candidate = node; candidateOffset = pos; }
+                    pos = following;
                 }
-                if ((p.ReadUInt8(view, pos + 24) & 1) == 0) { candidate = node; candidateOffset = pos; }
-                pos = following;
+                if ((seen || foundWanted || resume) && candidate != 0)
+                {
+                    if (!ExamineObject(ref p, candidate, fib, view, candidateOffset, blockBytes)) return DOS.Error.DiskNotValidated;
+                    RecordResume(ref p, fib, current, (uint)candidateOffset, next);
+                    return DOS.Error.None;
+                }
+                if (foundWanted || resume) seen = true;
             }
-            if ((seen || foundWanted) && candidate != 0)
-                return ExamineObject(ref p, candidate, fib, view, candidateOffset, blockBytes)
-                    ? DOS.Error.None : DOS.Error.DiskNotValidated;
-            if (foundWanted) seen = true;
-            next = p.ReadUInt32(view, 16);
+            if (next != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            // The previous entry is gone and no usable position was recorded:
+            // every remaining entry still follows it, so list from the start.
+            seen = true; hintContainer = 0;
         }
-        return next != 0 ? DOS.Error.DiskNotValidated : seen ? DOS.Error.NoMoreEntries : DOS.Error.DiskNotValidated;
+        return DOS.Error.DiskNotValidated;
+    }
+
+    // FIB reserved words that let ExNext resume after its entry disappears.
+    internal const int ResumeContainerOffset = 248, ResumeOffsetOffset = 252, ResumeNextOffset = 256;
+
+    internal static void RecordResume<T>(ref T p, APTR fib, uint container, uint offset, uint next)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        p.WriteUInt32(fib, ResumeContainerOffset, container);
+        p.WriteUInt32(fib, ResumeOffsetOffset, offset);
+        p.WriteUInt32(fib, ResumeNextOffset, next);
+    }
+
+    /// <summary>True when the mounted classic volume keeps deleted files in .recycled.</summary>
+    public static bool RecyclingEnabled<T>(ref T p, APTR buffer) where T : struct, IAmigaFileSystemPlatform
+    {
+        var view = RootView(ref p, buffer);
+        return view.IsNotNull && (p.ReadUInt8(view, 20) & 64) != 0;
     }
 
     public static bool CountUsed<T>(ref T p, APTR buffer, out uint used) where T : struct, IAmigaFileSystemPlatform
@@ -673,6 +717,7 @@ public static partial class AmigaSmartFileSystemCore
         if (view.IsNull) return false;
         var blockCount = p.BlockCount; var blockBytes = p.BlockBytes;
         var rootContainer = p.ReadUInt32(view, 104);
+        var recycling = (p.ReadUInt8(view, 20) & 64) != 0;
         if (!TransactionReadable(ref p, rootContainer, buffer, blockCount)) return false;
         view = View(ref p, rootContainer, ObjectId, buffer, blockCount);
         if (view.IsNull) return false;
@@ -680,6 +725,13 @@ public static partial class AmigaSmartFileSystemCore
         var reserved = p.ReservedBlocks + 1; // SFS keeps one root at the end.
         if (reserved > blockCount || free > blockCount - reserved) return false;
         used = blockCount - reserved - free;
+        // SmartFilesystem 1.279 reports space held by .recycled as free: it
+        // reclaims recycled files when an allocation needs their blocks.
+        if (recycling)
+        {
+            var recycled = p.ReadUInt32(view, (int)blockBytes - 36);
+            used = recycled < used ? used - recycled : 0;
+        }
         return true;
     }
 }
