@@ -1456,8 +1456,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
     public static bool SetMetadata<T>(ref T p, ref Work w, ref Request r, DosPacketAction action)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
+        if (action == DosPacketAction.RenameDisk) return Relabel(ref p, ref w, r.Name, r.Length);
         if (action != DosPacketAction.SetProtection && action != DosPacketAction.SetDate &&
-            action != DosPacketAction.SetComment) return Fail(ref w, DOS.Error.ActionNotKnown);
+            action != DosPacketAction.SetComment && action != DosPacketAction.SetOwner) return Fail(ref w, DOS.Error.ActionNotKnown);
         if (action == DosPacketAction.SetComment && r.Length > 79) return Fail(ref w, DOS.Error.CommentTooBig);
         if (action == DosPacketAction.SetDate && !p.IsMapped(r.Buffer, 12)) return Fail(ref w, DOS.Error.BadNumber);
         if (action == DosPacketAction.SetComment && !p.IsMapped(r.Buffer, r.Length)) return Fail(ref w, DOS.Error.BadNumber);
@@ -1466,6 +1467,15 @@ public static partial class AmigaSmartFileSystem2WriteCore
                 if (p.ReadUInt8(r.Buffer, (int)i) == 0) return Fail(ref w, DOS.Error.BadNumber);
         if (!Prepare(ref p, ref w) || !Sfs2Layout.Object(ref p, r.Node, w.Meta, out var at))
             return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (action == DosPacketAction.SetOwner)
+        {
+            // UID << 16 | GID (Request.Position) in the record's first word.
+            if (r.Position > uint.MaxValue) return Fail(ref w, DOS.Error.BadNumber);
+            if (p.ReadUInt32(w.Meta, at) == (uint)r.Position) return true;
+            if (!Begin(ref p, ref w) || !Sfs2Layout.Object(ref p, r.Node, w.Meta, out at)) return false;
+            p.WriteUInt32(w.Meta, at, (uint)r.Position);
+            return Put(ref p, ref w, p.ReadUInt32(w.Meta, 8), w.Meta) && Finish(ref p, ref w);
+        }
         if (action == DosPacketAction.SetProtection)
         {
             if (r.Position > uint.MaxValue) return Fail(ref w, DOS.Error.BadNumber);

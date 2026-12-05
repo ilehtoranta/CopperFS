@@ -2016,8 +2016,9 @@ public static partial class AmigaSmartFileSystemWriteCore
     private static bool MetadataOperation<T>(ref T p, ref Work w, ref Request r, DosPacketAction action)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
+        if (action == DosPacketAction.RenameDisk) return Relabel(ref p, ref w, r.Name, r.Length);
         if (action != DosPacketAction.SetProtection && action != DosPacketAction.SetDate &&
-            action != DosPacketAction.SetComment) return Fail(ref w, DOS.Error.ActionNotKnown);
+            action != DosPacketAction.SetComment && action != DosPacketAction.SetOwner) return Fail(ref w, DOS.Error.ActionNotKnown);
         if (action == DosPacketAction.SetComment && r.Length > 79) return Fail(ref w, DOS.Error.CommentTooBig);
         if (action == DosPacketAction.SetDate && !p.IsMapped(r.Buffer, 12)) return Fail(ref w, DOS.Error.BadNumber);
         if (action == DosPacketAction.SetComment && !p.IsMapped(r.Buffer, r.Length)) return Fail(ref w, DOS.Error.BadNumber);
@@ -2033,7 +2034,10 @@ public static partial class AmigaSmartFileSystemWriteCore
         var container = p.ReadUInt32(original, 8);
         if (action != DosPacketAction.SetComment)
         {
-            if (!AttributeValue(ref p, ref w, ref r, action == DosPacketAction.SetDate, out var field, out var value)) return false;
+            // SET_OWNER stores UID << 16 | GID (Request.Position) in the record's first word.
+            var field = 0; var value = (uint)r.Position;
+            if (action != DosPacketAction.SetOwner &&
+                !AttributeValue(ref p, ref w, ref r, action == DosPacketAction.SetDate, out field, out value)) return false;
             if (p.ReadUInt32(original, at + field) == value) return true;
             if (!Begin(ref p, ref w)) return false;
             var image = Edit(ref p, ref w, container, ObjectId, w.Meta);

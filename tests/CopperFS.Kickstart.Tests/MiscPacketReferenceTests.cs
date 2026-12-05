@@ -39,6 +39,51 @@ public static class MiscPacketProbe
 {
     public static int Rom() => Run(true);
     public static int Copper() => Run(false);
+    // SFS arms on a volume where SmartFilesystem 1.279 made Data/Payload.
+    public static int SfsSetup() => InhibitProbe.SfsSetup();
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2Setup() => InhibitProbe.Sfs2Setup();
+    public static int Sfs2() => Run(false, 3);
+    // After a remount: the root's name and Data/Payload's owner.
+    public static int SfsCheck() => Check(2);
+    public static int Sfs2Check() => Check(3);
+
+    private static int Check(uint kind)
+    {
+        var library = Exec.OpenLibrary("dos.library", 37);
+        if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
+        DOS.DOSLibraryBase = library.Value;
+        APTR.WriteUInt32(Exec.FindTask(CString.FromPointer(0)), 184, uint.MaxValue);
+        var control = APTR.FromPointer(Exec.AllocMem(1024, Exec.MemoryFlags.Public | Exec.MemoryFlags.Clear));
+        var fib = APTR.FromPointer(Exec.AllocMem(260, Exec.MemoryFlags.Public | Exec.MemoryFlags.Clear));
+        if (control.IsNull || fib.IsNull) { CorrectnessProbe.Report(250); return 11; }
+        CorrectnessProbe.Report(200);
+        for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
+        var setup = CorrectnessProbe.Mount(control, kind, classicSfsReservedBlocks: 1);
+        if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
+        var d = APTR.FromPointer(control.Raw + 512);
+        var root = DOS.Lock("SEQ0:", DOS.LockMode.Shared);
+        if (root.HasValue)
+        {
+            if (DOS.Examine(root.Value, fib) != 0) { APTR.WriteUInt32(d, 0, APTR.ReadUInt32(fib, 8)); APTR.WriteUInt32(d, 4, APTR.ReadUInt32(fib, 12)); APTR.WriteUInt32(d, 8, APTR.ReadUInt32(fib, 16)); }
+            DOS.UnLock(root.Value);
+        }
+        var named = DOS.Lock("Relabelled:", DOS.LockMode.Shared);
+        APTR.WriteUInt32(d, 12, named.HasValue ? 1u : unchecked((uint)DOS.IoErr()));
+        if (named.HasValue) DOS.UnLock(named.Value);
+        var owned = DOS.Lock("SEQ0:Data/Payload", DOS.LockMode.Shared);
+        if (owned.HasValue)
+        {
+            if (DOS.Examine(owned.Value, fib) != 0) APTR.WriteUInt32(d, 16, (uint)APTR.ReadUInt16(fib, 224) << 16 | APTR.ReadUInt16(fib, 226));
+            DOS.UnLock(owned.Value);
+        }
+        for (var attempt = 0; attempt < 50; attempt++)
+        {
+            if (DOS.Inhibit("SEQ0:", 1) != 0) { CorrectnessProbe.Report(210); return 0; }
+            DOS.Delay(10);
+        }
+        return CorrectnessProbe.Failed(control, 90);
+    }
 
     private static void Record(APTR d, int index, int result)
     {
@@ -54,7 +99,7 @@ public static class MiscPacketProbe
         return APTR.ReadUInt8(text, length) == 0;
     }
 
-    private static int Run(bool rom)
+    private static int Run(bool rom, uint kind = 1)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -67,7 +112,7 @@ public static class MiscPacketProbe
         if (control.IsNull || name.IsNull || fib.IsNull || info.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         var port = DOS.DeviceProc("SEQ0:");

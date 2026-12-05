@@ -55,7 +55,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (state > 1 || (state == 1 ? p.RedoOverlay != active : p.RedoOverlay.IsNotNull))
             return Fail(ref w, DOS.Error.DiskNotValidated);
         var storage = p.ReadUInt32(group, 8);
-        if (operation < TrstOperation.Write || operation > TrstOperation.SetDate ||
+        if (operation < TrstOperation.Write || operation > TrstOperation.Relabel ||
             w.Meta.IsNull || !p.IsMapped(w.Meta, bytes) || w.Data.IsNull || !p.IsMapped(w.Data, bytes) ||
             w.Bitmap.IsNull || !p.IsMapped(w.Bitmap, bytes) || w.Journal.IsNull || !p.IsMapped(w.Journal, bytes) ||
             Overlap(group, storage, w.Meta, bytes) || Overlap(group, storage, w.Data, bytes) ||

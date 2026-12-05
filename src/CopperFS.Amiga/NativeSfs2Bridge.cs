@@ -247,6 +247,8 @@ internal static class NativeSfs2Bridge
             AmigaSmartFileSystem2WriteCore.TrstOperation.Resize => AmigaSmartFileSystem2WriteCore.Resize(ref p, ref work, request.Node, request.Position),
             AmigaSmartFileSystem2WriteCore.TrstOperation.SetComment => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetComment),
             AmigaSmartFileSystem2WriteCore.TrstOperation.SetDate => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetDate),
+            AmigaSmartFileSystem2WriteCore.TrstOperation.SetOwner => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetOwner),
+            AmigaSmartFileSystem2WriteCore.TrstOperation.Relabel => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.RenameDisk),
             _ => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetProtection)
         };
 #endif
@@ -272,7 +274,9 @@ internal static class NativeSfs2Bridge
             5 => AmigaSmartFileSystem2WriteCore.TrstOperation.Rename,
             8 => AmigaSmartFileSystem2WriteCore.TrstOperation.Resize,
             _ => argument == (uint)DosPacketAction.SetComment ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetComment :
-                argument == (uint)DosPacketAction.SetDate ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetDate : AmigaSmartFileSystem2WriteCore.TrstOperation.SetProtection
+                argument == (uint)DosPacketAction.SetDate ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetDate :
+                argument == (uint)DosPacketAction.SetOwner ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetOwner :
+                argument == (uint)DosPacketAction.RenameDisk ? AmigaSmartFileSystem2WriteCore.TrstOperation.Relabel : AmigaSmartFileSystem2WriteCore.TrstOperation.SetProtection
         };
         var ok = Mutate(state, ref r, kind, out _, out work.Error);
         request.Node = r.Node; work.JournalCursor = APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartJournalCursorOffset);

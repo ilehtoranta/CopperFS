@@ -110,7 +110,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         actual = 0; w.Error = DOS.Error.None; w.TrstObjectHint = APTR.Null; w.TrstContinuation = APTR.Null;
-        if (operation < TrstOperation.Write || operation > TrstOperation.ReplaceFile)
+        if (operation < TrstOperation.Write || operation > TrstOperation.Relabel)
             return Fail(ref w, DOS.Error.BadNumber);
         if (!TrstGroupValid(ref p, group)) return Fail(ref w, DOS.Error.NoFreeStore);
         var span = p.ReadUInt32(group, 8); var bytes = p.BlockBytes;
@@ -227,6 +227,8 @@ public static partial class AmigaSmartFileSystemWriteCore
             TrstOperation.SetProtection => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetProtection),
             TrstOperation.SetComment => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetComment),
             TrstOperation.SetDate => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetDate),
+            TrstOperation.SetOwner => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetOwner),
+            TrstOperation.Relabel => SetMetadata(ref p, ref w, ref r, DosPacketAction.RenameDisk),
             TrstOperation.ReplaceFile => ReplaceFile(ref p, ref w, ref r),
             _ => false
         };

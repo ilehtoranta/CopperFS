@@ -45,6 +45,9 @@ public static class NativeSfsStandaloneHandler
         }
 
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.PortOffset, port.Raw);
+#if COPPERSTART_SMART_ONLY
+        APTR.WriteUInt32(state, NativeAmigaFileSystem.StartupMessageOffset, startup.Raw);
+#endif
         var device = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset) << 2); // dp_Arg3, DosList BPTR
         if (dosType == 0)
         {

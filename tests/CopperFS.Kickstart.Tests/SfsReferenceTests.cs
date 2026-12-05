@@ -195,6 +195,35 @@ public sealed partial class OriginalHandlerCorrectnessTests
         Assert.True(results["Original"].SequenceEqual(results["Copper"]), "Differs from SmartFilesystem 1.279; see " + root);
     }
 
+    // RENAME_DISK, SET_OWNER, WRITE_PROTECT, CHANGE_MODE and GET/FREE_DISK_FSSM
+    // (MiscPacketProbe), then what a remount of the result shows.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalMiscPackets(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("misc", media, "MiscPacketProbe", "Setup", [""], _ => true, 24);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("misc", media));
+        // Remount each handler's result under both handlers: the new name and
+        // owner are on disk in a form either one reads back the same way.
+        var root = SfsReference.Root("misc", media);
+        var stem = SfsReference.Stem(media);
+        var checks = new List<uint[]>();
+        foreach (var writer in new[] { "original", "copper" })
+        {
+            var written = File.ReadAllBytes(Path.Combine(root, writer + "-", "disk.hdf"));
+            foreach (var (reader, handler) in new[] { ("original", SfsReference.Original), ("copper", SfsReference.Candidate(media)) })
+            {
+                var label = $"check-{writer}-{reader}";
+                await Run(root, media, label, handler, written, false, "MiscPacketProbe::" + stem + "Check");
+                checks.Add(ProbeData(root, label).Take(5).ToArray());
+                output.WriteLine($"{media} {label}: " + string.Join(",", checks[^1]));
+            }
+        }
+        Assert.All(checks, check => Assert.Equal(checks[0], check));
+        Assert.Equal(0x00050007u, checks[0][4]);
+        Assert.Equal(1u, checks[0][3]);
+    }
+
     [SfsReferenceTheory]
     [InlineData("sfs")] [InlineData("sfs2")]
     public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExNext(string media)

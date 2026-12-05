@@ -257,6 +257,8 @@ public static partial class NativeSfsExtension
             ResizeOperation => AmigaSmartFileSystemWriteCore.TrstOperation.Resize,
             _ => argument == (uint)DosPacketAction.SetComment ? AmigaSmartFileSystemWriteCore.TrstOperation.SetComment :
                 argument == (uint)DosPacketAction.SetDate ? AmigaSmartFileSystemWriteCore.TrstOperation.SetDate :
+                argument == (uint)DosPacketAction.SetOwner ? AmigaSmartFileSystemWriteCore.TrstOperation.SetOwner :
+                argument == (uint)DosPacketAction.RenameDisk ? AmigaSmartFileSystemWriteCore.TrstOperation.Relabel :
                 AmigaSmartFileSystemWriteCore.TrstOperation.SetProtection
         };
         if (operation == ResizeOperation) request.Position = request.Length;
