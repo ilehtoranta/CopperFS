@@ -10,6 +10,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
     private struct NativeCursor
     {
         public uint Next, Offset, Visited;
+        public AmigaChainGuard Chain;
     }
 
     private static bool StartNative<T>(ref T p, ref Work w, uint first, out NativeCursor cursor)
@@ -31,7 +32,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (cursor.Offset == p.BlockBytes)
         {
             if (cursor.Next == 0) { end = true; return true; }
-            if (cursor.Visited >= p.BlockCount ||
+            if (cursor.Visited >= p.BlockCount || cursor.Chain.Repeats(cursor.Next) ||
                 !Sfs2Layout.Block(ref p, cursor.Next, NativeRedoId, w.Journal))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
             cursor.Next = p.ReadUInt32(w.Journal, 12);
@@ -49,7 +50,24 @@ public static partial class AmigaSmartFileSystem2WriteCore
         return !end || Fail(ref w, DOS.Error.DiskNotValidated);
     }
 
-    private static bool NativePass<T>(ref T p, ref Work w, uint first, bool apply)
+    // A replay target must not be the transaction marker or a block of the
+    // redo chain itself: writing it would corrupt the rest of the replay.
+    private static bool InNativeJournal<T>(ref T p, ref Work w, uint marker, uint first, uint target)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (target == marker) return true;
+        var chain = new AmigaChainGuard();
+        var next = first;
+        for (var visited = 0u; next != 0 && visited < p.BlockCount; visited++)
+        {
+            if (next == target) return true;
+            if (chain.Repeats(next) || !Sfs2Layout.Block(ref p, next, NativeRedoId, w.Data)) return true;
+            next = p.ReadUInt32(w.Data, 12);
+        }
+        return next != 0;
+    }
+
+    private static bool NativePass<T>(ref T p, ref Work w, uint marker, uint first, bool apply)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         if (!StartNative(ref p, ref w, first, out var cursor)) return false;
@@ -74,6 +92,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
             if (!NativeRequired(ref p, ref w, ref cursor, out var bits)) return false;
             if (target < p.ReservedBlocks || target >= p.BlockCount - 1 ||
                 (bits & ~1) != 0) return Fail(ref w, DOS.Error.DiskNotValidated);
+            // The validation pass reads w.Data for the chain walk; it holds no image yet.
+            if (!apply && InNativeJournal(ref p, ref w, marker, first, target))
+                return Fail(ref w, DOS.Error.DiskNotValidated);
             if (apply)
             {
                 if ((bits & 1) != 0) p.Clear(w.Data, p.BlockBytes);
@@ -122,8 +143,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     private static bool ReplayNative<T>(ref T p, ref Work w, uint marker, uint first)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
-        if (!NativePass(ref p, ref w, first, false)) return false;
-        if (!NativePass(ref p, ref w, first, true) || !p.Flush())
+        if (!NativePass(ref p, ref w, marker, first, false)) return false;
+        if (!NativePass(ref p, ref w, marker, first, true) || !p.Flush())
             return Fail(ref w, DOS.Error.DiskNotValidated);
         p.Clear(w.Meta, p.BlockBytes);
         p.WriteUInt32(w.Meta, 0, TransactionOk); p.WriteUInt32(w.Meta, 8, marker);

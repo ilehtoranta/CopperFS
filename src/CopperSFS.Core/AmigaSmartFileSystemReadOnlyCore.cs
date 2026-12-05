@@ -531,7 +531,8 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
             // Longer components match their first 107 characters, as stored by 1.279.
             var compare = end - start > AmigaSmartFileSystemCore.MaxNameLength ? AmigaSmartFileSystemCore.MaxNameLength : end - start;
             var matched = 0u; uint previous = 0;
-            for (var visited = 0u; next != 0 && visited < p.BlockCount; visited++)
+            var cycle1 = new AmigaChainGuard();
+            for (var visited = 0u; next != 0 && visited < p.BlockCount && !cycle1.Repeats(next); visited++)
             {
                 var metadata = HeaderView(ref p, next, Objects, scratch, v.Format);
                 if (metadata.IsNull || p.ReadUInt32(metadata, 12) != directory ||
@@ -819,7 +820,8 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         for (var pass = 0; pass < 2; pass++)
         {
             var block = first; uint previous = 0;
-            for (var visited = 0u; block != 0 && visited < p.BlockCount; visited++)
+            var cycle2 = new AmigaChainGuard();
+            for (var visited = 0u; block != 0 && visited < p.BlockCount && !cycle2.Repeats(block); visited++)
             {
                 var image = metadata;
                 if (borrow) image = HeaderView(ref p, block, Objects, metadata, v.Format);

@@ -125,7 +125,7 @@ public static partial class AmigaSmartFileSystemCore
         var end = (int)blockBytes;
         for (var at = 24; at + 27 <= end;)
         {
-            if (p.ReadUInt8(buffer, at + 25) == 0) return wanted == 0;
+            if (RecordsEnd(ref p, buffer, at)) return wanted == 0;
             if (!ObjectEnd(ref p, buffer, at, end, out next)) return false;
             if (p.ReadUInt32(buffer, at + 4) == wanted) { offset = at; return true; }
             if (next <= at || next > end) return false;
@@ -133,6 +133,11 @@ public static partial class AmigaSmartFileSystemCore
         }
         return wanted == 0;
     }
+
+    // A container's records end at the first record with node 0 or an empty
+    // name. Reader and writer share this one rule (objectnode, name[0]).
+    internal static bool RecordsEnd<T>(ref T p, APTR buffer, int at) where T : struct, IAmigaGuestMemory =>
+        p.ReadUInt32(buffer, at + 4) == 0 || p.ReadUInt8(buffer, at + 25) == 0;
 
     private static bool ObjectEnd<T>(ref T p, APTR buffer, int at, int end, out int next)
         where T : struct, IAmigaFileSystemPlatform
@@ -215,13 +220,17 @@ public static partial class AmigaSmartFileSystemCore
             childShift = shift - 5;
         }
         var index = root;
-        for (var depth = 0u; depth < blockCount; depth++)
+        var parentStride = uint.MaxValue;
+        for (var depth = 0u; depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             var buffer = View(ref p, index, NodeId, scratch, blockCount);
             if (buffer.IsNull) return APTR.Null;
             var first = p.ReadUInt32(buffer, 12);
             var stride = p.ReadUInt32(buffer, 16);
-            if (stride == 0 || node < first) return APTR.Null;
+            // Each level covers a strictly smaller node range than its parent,
+            // so a node block that points at itself or an ancestor is damage.
+            if (stride == 0 || stride >= parentStride || node < first) return APTR.Null;
+            parentStride = stride;
             var relative = node - first;
             if (stride == 1)
             {
@@ -332,14 +341,19 @@ public static partial class AmigaSmartFileSystemCore
                 if (directory == RootNode) record = APTR.Null;
                 continue;
             }
+            var containers = new AmigaChainGuard();
+            var previousContainer = 0u;
             for (var visited = 0u; next != 0 && visited < blockCount; visited++)
             {
-                view = View(ref p, next, ObjectId, metadata, blockCount);
-                if (view.IsNull || p.ReadUInt32(view, 12) != directory)
+                view = containers.Repeats(next) ? APTR.Null : View(ref p, next, ObjectId, metadata, blockCount);
+                // Each container names its predecessor (0 for the first): a
+                // chain that loops back fails this before it can repeat.
+                if (view.IsNull || p.ReadUInt32(view, 12) != directory || p.ReadUInt32(view, 20) != previousContainer)
                 { error = DOS.Error.DiskNotValidated; return 0; }
+                previousContainer = next;
                 for (var pos = 24; pos + 27 <= blockBytes;)
                 {
-                    if (p.ReadUInt8(view, pos + 25) == 0) break;
+                    if (RecordsEnd(ref p, view, pos)) break;
                     if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following))
                     { error = DOS.Error.DiskNotValidated; return 0; }
                     var count = following - pos;
@@ -385,8 +399,10 @@ public static partial class AmigaSmartFileSystemCore
         var view = View(ref p, table, 0x48544142, scratch, blockCount);
         if (view.IsNull || p.ReadUInt32(view, 12) != directory) return 0;
         var node = p.ReadUInt32(view, 16 + (int)(hash % ((bytes - 16) / 4)) * 4);
+        var chain = new AmigaChainGuard();
         for (var visited = 0u; node != 0 && visited < blockCount; visited++)
         {
+            if (chain.Repeats(node)) return 0;
             view = NodeView(ref p, node, nodeRoot, blockCount, bytes, scratch, out var slot);
             if (view.IsNull) return 0;
             var container = p.ReadUInt32(view, slot);
@@ -434,11 +450,20 @@ public static partial class AmigaSmartFileSystemCore
         where T : struct, IAmigaFileSystemPlatform
     {
         size = next = 0;
+        if (!ExtentInVolume(ref p, key, 1, blockCount)) return false;
         var view = ExtentRecordView(ref p, root, key, scratch, blockCount, blockBytes, out _, out var at);
         if (view.IsNull) return false;
         next = p.ReadUInt32(view, at + 4);
         size = p.ReadUInt16(view, at + 12);
-        return size != 0;
+        return size != 0 && ExtentInVolume(ref p, key, size, blockCount);
+    }
+
+    /// <summary>Data extents lie between the reserved area and the trailing root.</summary>
+    internal static bool ExtentInVolume<T>(ref T p, uint key, uint count, uint blockCount)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        var first = p.ReservedBlocks == 0 ? 1u : p.ReservedBlocks;
+        return key >= first && key < blockCount - 1 && count <= blockCount - 1 - key;
     }
 
     internal static APTR ExtentRecordView<T>(ref T p, uint root, uint key, APTR scratch,
@@ -447,7 +472,7 @@ public static partial class AmigaSmartFileSystemCore
     {
         leafBlock = 0; offset = 0;
         var block = root;
-        for (var depth = 0u; block != 0 && depth < blockCount; depth++)
+        for (var depth = 0u; block != 0 && depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             var view = View(ref p, block, TreeId, scratch, blockCount);
             if (view.IsNull) return APTR.Null;
@@ -499,7 +524,9 @@ public static partial class AmigaSmartFileSystemCore
             cursor.Node = 0;
             var view = ObjectView(ref p, node, metadata, out var at, out _);
             if (view.IsNull) { error = DOS.Error.DiskNotValidated; return -1; }
-            if ((p.ReadUInt8(view, at + 24) & (128 | 64)) != 0) { error = DOS.Error.ObjectWrongType; return -1; }
+            // Directories, soft links and hard links (OTYPE_HARDLINK, 32) carry no
+            // data extents of their own; CopperSFS never creates hard links.
+            if ((p.ReadUInt8(view, at + 24) & (128 | 64 | 32)) != 0) { error = DOS.Error.ObjectWrongType; return -1; }
             cursor.Size = p.ReadUInt32(view, at + 16);
             cursor.First = p.ReadUInt32(view, at + 12);
             var mount = p.SfsMountStorage;
@@ -543,12 +570,13 @@ public static partial class AmigaSmartFileSystemCore
             }
         }
         if (fileBlock < extentStart) { extent = cursor.First; extentStart = 0; extentSize = 0; next = 0; }
+        var extents = new AmigaChainGuard();
         while (copied < length)
         {
             while (extentSize == 0 || fileBlock >= extentStart + extentSize)
             {
                 if (extentSize != 0) { extentStart += extentSize; extent = next; }
-                if (extent == 0 || !Extent(ref p, tree, extent, metadata,
+                if (extent == 0 || extents.Repeats(extent) || !Extent(ref p, tree, extent, metadata,
                     blockCount, blockBytes, out extentSize, out next)) goto failed;
             }
             var diskBlock = extent + fileBlock - extentStart;
@@ -653,21 +681,34 @@ public static partial class AmigaSmartFileSystemCore
         for (var pass = 0; pass < 2; pass++)
         {
             var next = first;
+            var containers = new AmigaChainGuard();
+            var previousContainer = 0u;
             for (var visited = 0u; next != 0 && visited < blockCount; visited++)
             {
                 var current = next;
+                if (containers.Repeats(current)) return DOS.Error.DiskNotValidated;
                 view = View(ref p, current, ObjectId, metadata, blockCount);
-                if (view.IsNull || p.ReadUInt32(view, 12) != directory) return DOS.Error.DiskNotValidated;
+                if (view.IsNull || p.ReadUInt32(view, 12) != directory || p.ReadUInt32(view, 20) != previousContainer)
+                    return DOS.Error.DiskNotValidated;
+                previousContainer = current;
                 next = p.ReadUInt32(view, 16);
                 // The previous entry's container became empty and was unlinked.
-                if (!seen && hintContainer != 0 && current == hintNext) seen = true;
+                // A damaged chain can also lead back to an earlier container;
+                // only a sound chain may continue from the recorded successor.
+                if (!seen && hintContainer != 0 && current == hintNext)
+                {
+                    if (!ContainerChainSound(ref p, directory, first, metadata, blockCount)) return DOS.Error.DiskNotValidated;
+                    view = View(ref p, current, ObjectId, metadata, blockCount);
+                    if (view.IsNull) return DOS.Error.DiskNotValidated;
+                    seen = true;
+                }
                 var resume = !seen && hintContainer != 0 && current == hintContainer;
                 var candidate = 0u;
                 var candidateOffset = 0;
                 var foundWanted = false;
                 for (var pos = 24; pos + 27 <= blockBytes;)
                 {
-                    if (p.ReadUInt8(view, pos + 25) == 0) break;
+                    if (RecordsEnd(ref p, view, pos)) break;
                     var node = p.ReadUInt32(view, pos + 4);
                     if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following)) return DOS.Error.DiskNotValidated;
                     if (node == wanted) { foundWanted = true; break; }
@@ -694,6 +735,23 @@ public static partial class AmigaSmartFileSystemCore
 
     // FIB reserved words that let ExNext resume after its entry disappears.
     internal const int ResumeContainerOffset = 248, ResumeOffsetOffset = 252, ResumeNextOffset = 256;
+
+    // Walk a directory's whole container chain: every container belongs to the
+    // directory, names its predecessor, and the chain ends.
+    private static bool ContainerChainSound<T>(ref T p, uint directory, uint first, APTR scratch, uint blockCount)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        var containers = new AmigaChainGuard();
+        var previous = 0u; var next = first;
+        for (var visited = 0u; next != 0 && visited < blockCount; visited++)
+        {
+            if (containers.Repeats(next)) return false;
+            var view = View(ref p, next, ObjectId, scratch, blockCount);
+            if (view.IsNull || p.ReadUInt32(view, 12) != directory || p.ReadUInt32(view, 20) != previous) return false;
+            previous = next; next = p.ReadUInt32(view, 16);
+        }
+        return next == 0;
+    }
 
     internal static void RecordResume<T>(ref T p, APTR fib, uint container, uint offset, uint next)
         where T : struct, IAmigaFileSystemPlatform

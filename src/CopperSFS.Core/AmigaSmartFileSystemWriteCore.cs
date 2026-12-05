@@ -142,7 +142,8 @@ public static partial class AmigaSmartFileSystemWriteCore
             }
         }
         var entry = w.JournalHead;
-        for (var guard = 0u; entry != 0 && guard < w.BlockCount; guard++)
+        var cycle1 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < w.BlockCount && !cycle1.Repeats(entry); guard++)
         {
             if (!AmigaSmartFileSystemCore.Block(ref p, entry, UndoId, w.Journal, w.BlockCount, w.BlockBytes))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
@@ -160,7 +161,8 @@ public static partial class AmigaSmartFileSystemWriteCore
         { found = true; return true; }
         found = false;
         var entry = w.JournalHead;
-        for (var guard = 0u; entry != 0 && guard < w.BlockCount; guard++)
+        var cycle2 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < w.BlockCount && !cycle2.Repeats(entry); guard++)
         {
             if (!AmigaSmartFileSystemCore.Block(ref p, entry, UndoId, w.Journal, w.BlockCount, w.BlockBytes))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
@@ -193,7 +195,8 @@ public static partial class AmigaSmartFileSystemWriteCore
             return true;
         }
         var entry = w.JournalHead;
-        for (var guard = 0u; entry != 0 && guard < w.BlockCount; guard++)
+        var cycle3 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < w.BlockCount && !cycle3.Repeats(entry); guard++)
         {
             if (!AmigaSmartFileSystemCore.Block(ref p, entry, UndoId, w.Journal, w.BlockCount, w.BlockBytes))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
@@ -419,7 +422,8 @@ public static partial class AmigaSmartFileSystemWriteCore
             if (p.ReadUInt32(w.Journal) == NativeRedoId)
                 return ReplayNative(ref p, ref w, marker, entry);
         }
-        for (var guard = 0u; entry != 0 && guard < w.BlockCount; guard++)
+        var cycle4 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < w.BlockCount && !cycle4.Repeats(entry); guard++)
         {
             if (!AmigaSmartFileSystemCore.Block(ref p, entry, UndoId, w.Journal, w.BlockCount, w.BlockBytes))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
@@ -726,7 +730,8 @@ public static partial class AmigaSmartFileSystemWriteCore
     {
         var container = w.AdminContainer;
         var tail = 0u; var emptyContainer = 0u; var emptyOffset = 0;
-        for (var guard = 0u; container != 0 && guard < w.BlockCount; guard++)
+        var cycle5 = new AmigaChainGuard();
+        for (var guard = 0u; container != 0 && guard < w.BlockCount && !cycle5.Repeats(container); guard++)
         {
             if (!Read(ref p, ref w, container, AdminId, w.Meta)) return 0;
             for (var at = 24; at + 8 <= w.BlockBytes; at += 8)
@@ -854,7 +859,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         end = 24;
         while (end + 27 <= w.BlockBytes)
         {
-            if (p.ReadUInt32(buffer, end + 4) == 0) return true;
+            if (AmigaSmartFileSystemCore.RecordsEnd(ref p, buffer, end)) return true;
             var nameEnd = end + 25;
             while (nameEnd < w.BlockBytes && p.ReadUInt8(buffer, nameEnd) != 0) nameEnd++;
             if (nameEnd == end + 25 || nameEnd >= w.BlockBytes)
@@ -1188,7 +1193,8 @@ public static partial class AmigaSmartFileSystemWriteCore
         image = APTR.Null; diskBlock = lastKey = lastSize = lastStart = 0;
         lastLeaf = 0; lastOffset = 0;
         var key = first; var start = 0u;
-        for (var guard = 0u; key != 0 && guard < w.BlockCount; guard++)
+        var cycle6 = new AmigaChainGuard();
+        for (var guard = 0u; key != 0 && guard < w.BlockCount && !cycle6.Repeats(key); guard++)
         {
             var view = AmigaSmartFileSystemCore.ExtentRecordView(ref p, w.ExtentRoot, key, w.Meta,
                 w.BlockCount, w.BlockBytes, out lastLeaf, out lastOffset);
@@ -1196,7 +1202,7 @@ public static partial class AmigaSmartFileSystemWriteCore
                 return Fail(ref w, DOS.Error.DiskNotValidated);
             var count = p.ReadUInt16(view, lastOffset + 12);
             var next = p.ReadUInt32(view, lastOffset + 4);
-            if (count == 0 || key >= w.BlockCount || count > w.BlockCount - key ||
+            if (count == 0 || !AmigaSmartFileSystemCore.ExtentInVolume(ref p, key, count, w.BlockCount) ||
                 count > w.BlockCount - start) return Fail(ref w, DOS.Error.DiskNotValidated);
             lastKey = key; lastSize = count; lastStart = start;
             if (index < start + count) { image = view; diskBlock = key + index - start; return true; }
@@ -1217,7 +1223,7 @@ public static partial class AmigaSmartFileSystemWriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         leaf = w.ExtentRoot;
-        for (var depth = 0u; depth < w.BlockCount; depth++)
+        for (var depth = 0u; depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             var image = mutableScratch
                 ? (Read(ref p, ref w, leaf, TreeId, w.Meta) ? w.Meta : APTR.Null)
@@ -1617,7 +1623,8 @@ public static partial class AmigaSmartFileSystemWriteCore
     private static bool FreeFile<T>(ref T p, ref Work w, uint first)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
-        for (var guard = 0u; first != 0 && guard < w.BlockCount; guard++)
+        var cycle7 = new AmigaChainGuard();
+        for (var guard = 0u; first != 0 && guard < w.BlockCount && !cycle7.Repeats(first); guard++)
         {
             if (!RemoveExtent(ref p, ref w, first, out var next)) return false;
             first = next;
@@ -1650,11 +1657,13 @@ public static partial class AmigaSmartFileSystemWriteCore
         var shift = 0;
         while ((1u << shift) < w.BlockBytes) shift++;
         shift -= 5;
-        for (var depth = 0u; depth < w.BlockCount; depth++)
+        var parentStride = uint.MaxValue;
+        for (var depth = 0u; depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             if (!Read(ref p, ref w, leaf, NodeId, buffer)) return false;
             var first = p.ReadUInt32(buffer, 12); var stride = p.ReadUInt32(buffer, 16);
-            if (stride == 0 || node < first) return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (stride == 0 || stride >= parentStride || node < first) return Fail(ref w, DOS.Error.DiskNotValidated);
+            parentStride = stride;
             var index = (node - first) / stride;
             if (stride == 1)
             {
@@ -1674,6 +1683,10 @@ public static partial class AmigaSmartFileSystemWriteCore
         var nodeView = NodeRecord(ref p, ref w, node, w.Meta, out var nodeAt);
         if (nodeView.IsNull) return false;
         var successor = p.ReadUInt32(nodeView, nodeAt + 4);
+        // The chain the node is on is the one its stored hash16 selects, which
+        // need not match a hash recomputed from the name (another handler, a
+        // different case-sensitivity setting).
+        hash = p.ReadUInt16(nodeView, nodeAt + 8);
         var parentView = ObjectView(ref p, ref w, parent, w.Meta, out var at);
         if (parentView.IsNull) return Fail(ref w, DOS.Error.DiskNotValidated);
         var table = p.ReadUInt32(parentView, at + 12);
@@ -1689,7 +1702,8 @@ public static partial class AmigaSmartFileSystemWriteCore
             ReplaceWord(ref p, image, hashAt, successor);
             return PutSealed(ref p, ref w, table, image);
         }
-        for (var guard = 0u; current != 0 && guard < w.BlockCount; guard++)
+        var cycle8 = new AmigaChainGuard();
+        for (var guard = 0u; current != 0 && guard < w.BlockCount && !cycle8.Repeats(current); guard++)
         {
             nodeView = NodeRecord(ref p, ref w, current, w.Meta, out var slot);
             if (nodeView.IsNull) return false;
@@ -1711,7 +1725,8 @@ public static partial class AmigaSmartFileSystemWriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         var container = w.AdminContainer;
-        for (var guard = 0u; container != 0 && guard < w.BlockCount; guard++)
+        var cycle9 = new AmigaChainGuard();
+        for (var guard = 0u; container != 0 && guard < w.BlockCount && !cycle9.Repeats(container); guard++)
         {
             if (!Read(ref p, ref w, container, AdminId, w.Meta)) return false;
             for (var at = 24; at + 8 <= w.BlockBytes; at += 8)
@@ -1819,7 +1834,8 @@ public static partial class AmigaSmartFileSystemWriteCore
         if ((bits & 128) != 0)
         {
             var block = first;
-            for (var guard = 0u; block != 0 && guard < w.BlockCount; guard++)
+            var cycle10 = new AmigaChainGuard();
+            for (var guard = 0u; block != 0 && guard < w.BlockCount && !cycle10.Repeats(block); guard++)
             {
                 if (!Read(ref p, ref w, block, ObjectId, w.Data) || !ContainerEnd(ref p, ref w, w.Data, out var end)) return false;
                 if (end != 24) return Fail(ref w, DOS.Error.DirectoryNotEmpty);
@@ -1923,7 +1939,8 @@ public static partial class AmigaSmartFileSystemWriteCore
         if (directory)
         {
             var ancestor = r.Directory;
-            for (var guard = 0u; ancestor != AmigaSmartFileSystemCore.RootNode && guard < w.BlockCount; guard++)
+            var cycle11 = new AmigaChainGuard();
+            for (var guard = 0u; ancestor != AmigaSmartFileSystemCore.RootNode && guard < w.BlockCount && !cycle11.Repeats(ancestor); guard++)
             {
                 if (ancestor == r.Node) return Fail(ref w, DOS.Error.ObjectInUse);
                 if (!AmigaSmartFileSystemCore.Describe(ref p, ancestor, w.Meta, out _, out _, out ancestor))
@@ -2102,7 +2119,7 @@ public static partial class AmigaSmartFileSystemWriteCore
             w.NodeRoot, w.BlockCount, w.BlockBytes, w.Meta, out at);
         if (original.IsNull)
             return Fail(ref w, DOS.Error.DiskNotValidated);
-        if ((p.ReadUInt8(original, at + 24) & (128 | 64)) != 0) return Fail(ref w, DOS.Error.ObjectWrongType);
+        if ((p.ReadUInt8(original, at + 24) & (128 | 64 | 32)) != 0) return Fail(ref w, DOS.Error.ObjectWrongType);
         if (((p.ReadUInt32(original, at + 8) ^ 15) & 4) != 0) return Fail(ref w, DOS.Error.WriteProtected);
         var size = p.ReadUInt32(original, at + 16); var first = p.ReadUInt32(original, at + 12);
         var oldFirst = first;
@@ -2127,6 +2144,15 @@ public static partial class AmigaSmartFileSystemWriteCore
             var root = View(ref p, ref w, w.RootContainer, ObjectId, w.Meta);
             if (root.IsNull) return false;
             if (newBlocks - oldBlocks > p.ReadUInt32(root, (int)blockBytes - 28)) return Fail(ref w, DOS.Error.DiskFull);
+        }
+        // Validate the extent chain up to the written block before the
+        // transaction starts, so a damaged mapping leaves the volume untouched.
+        if (oldBlocks != 0)
+        {
+            var probe = r.Position / blockBytes;
+            if (probe >= oldBlocks) probe = oldBlocks - 1;
+            if (!FileBlockView(ref p, ref w, first, probe, out var mapped, out _, out _, out _, out _, out _, out _) || mapped == 0)
+                return Fail(ref w, DOS.Error.DiskNotValidated);
         }
         if (!Begin(ref p, ref w)) return false;
         // Relocate a complete aligned overwrite while keeping the old mapping
@@ -2287,7 +2313,8 @@ public static partial class AmigaSmartFileSystemWriteCore
         if (newBlocks < oldBlocks)
         {
             var current = first; var start = 0u;
-            for (var guard = 0u; current != 0 && guard < w.BlockCount; guard++)
+            var cycle12 = new AmigaChainGuard();
+            for (var guard = 0u; current != 0 && guard < w.BlockCount && !cycle12.Repeats(current); guard++)
             {
                 if (!AmigaSmartFileSystemCore.Extent(ref p, w.ExtentRoot, current, w.Meta, w.BlockCount, w.BlockBytes,
                     out var count, out var next)) return Fail(ref w, DOS.Error.DiskNotValidated);
