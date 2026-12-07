@@ -47,6 +47,32 @@ public static class MiscPacketProbe
     // After a remount: the root's name and Data/Payload's owner.
     public static int SfsCheck() => Check(2);
     public static int Sfs2Check() => Check(3);
+    // ACTION_SERIALIZE_DISK, then ACTION_DIE (last: it may end the handler).
+    public static int SfsLifecycle() => Lifecycle(2);
+    public static int Sfs2Lifecycle() => Lifecycle(3);
+
+    private static int Lifecycle(uint kind)
+    {
+        var library = Exec.OpenLibrary("dos.library", 37);
+        if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
+        DOS.DOSLibraryBase = library.Value;
+        APTR.WriteUInt32(Exec.FindTask(CString.FromPointer(0)), 184, uint.MaxValue);
+        var control = APTR.FromPointer(Exec.AllocMem(1024, Exec.MemoryFlags.Public | Exec.MemoryFlags.Clear));
+        if (control.IsNull) { CorrectnessProbe.Report(250); return 11; }
+        CorrectnessProbe.Report(200);
+        for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
+        var setup = CorrectnessProbe.Mount(control, kind, classicSfsReservedBlocks: 1);
+        if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
+        var d = APTR.FromPointer(control.Raw + 512);
+        var port = DOS.DeviceProc("SEQ0:");
+        Record(d, 0, DOS.DoPkt(port, 4200, 0, 0, 0, 0, 0));
+        var locked = DOS.Lock("SEQ0:Data/Payload", DOS.LockMode.Shared);
+        APTR.WriteUInt32(d, 8, locked.HasValue ? 1u : unchecked((uint)DOS.IoErr()));
+        if (locked.HasValue) DOS.UnLock(locked.Value);
+        Record(d, 3, DOS.DoPkt(port, (int)DosPacketAction.Die, 0, 0, 0, 0, 0));
+        CorrectnessProbe.Report(210);
+        return 0;
+    }
 
     private static int Check(uint kind)
     {

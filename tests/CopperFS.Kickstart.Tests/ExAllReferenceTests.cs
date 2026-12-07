@@ -38,6 +38,11 @@ public static class ExAllProbe
     public static int RomCreate() => Run(true, true);
     public static int Rom() => Run(true, false);
     public static int Copper() => Run(false, false);
+    // SFS arms: SmartFilesystem 1.279 creates SEQ0:X, then each handler scans it.
+    public static int SfsCreate() => Run(false, true, 2);
+    public static int Sfs() => Run(false, false, 2);
+    public static int Sfs2Create() => Run(false, true, 3);
+    public static int Sfs2() => Run(false, false, 3);
 
     // Digest one record of the given type: name, then the fields that type includes.
     private static uint Digest(APTR record, int type)
@@ -85,7 +90,29 @@ public static class ExAllProbe
         APTR.WriteUInt32(d, (index + 3) * 4, unchecked((uint)r));
     }
 
-    private static int Run(bool rom, bool create)
+    // Entries returned by each of the first four calls of a scan (words index..+3);
+    // at word layout: the second record's and the first name's offsets in the buffer,
+    // and the first name's second character.
+    private static void Batches(APTR d, int index, APTR port, BPTR directory, APTR buffer, int size, int type, APTR control, int layout)
+    {
+        for (var i = 0; i < 16; i += 4) APTR.WriteUInt32(control, i, 0);
+        for (var call = 0; call < 4; call++)
+        {
+            var r = DOS.DoPkt(port, (int)DosPacketAction.ExamineAll, unchecked((int)directory.Raw), unchecked((int)buffer.Raw), size, type, unchecked((int)control.Raw));
+            var count = APTR.ReadUInt32(control, DosLayout.ExAllControl.Entries);
+            APTR.WriteUInt32(d, (index + call) * 4, r == 0 ? 0x10000u | count | (unchecked((uint)DOS.IoErr()) << 20) : count);
+            if (call == 0 && count != 0)
+            {
+                var second = APTR.ReadUInt32(buffer, DosLayout.ExAllData.Next);
+                var name = APTR.ReadUInt32(buffer, DosLayout.ExAllData.Name);
+                APTR.WriteUInt32(d, layout * 4, (second == 0 ? 0xFFFFu : second - buffer.Raw) << 16 | (name - buffer.Raw) << 8 |
+                    APTR.ReadUInt8(APTR.FromPointer(name), 1));
+            }
+            if (r == 0) break;
+        }
+    }
+
+    private static int Run(bool rom, bool create, uint kind = 1)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -98,7 +125,7 @@ public static class ExAllProbe
         if (control.IsNull || buffer.IsNull || exall.IsNull || path.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         if (create)
@@ -132,6 +159,13 @@ public static class ExAllProbe
             Scan(d, 15, port, directory.Value, buffer, 4000, 3, exall, pattern);
             // A buffer too small for any record.
             Scan(d, 20, port, directory.Value, buffer, 8, 6, exall, APTR.Null);
+            if (kind != 1)
+            {
+                // Batch sizes and record packing (SFS arms only).
+                Batches(d, 25, port, directory.Value, buffer, 70, 2, exall, 29);
+                Batches(d, 30, port, directory.Value, buffer, 100, 6, exall, 34);
+                Batches(d, 35, port, directory.Value, buffer, 24, 2, exall, 38);
+            }
             DOS.UnLock(directory.Value);
         }
         for (var attempt = 0; attempt < 50; attempt++)

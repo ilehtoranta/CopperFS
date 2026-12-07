@@ -26,6 +26,21 @@ public sealed partial class AmigaSmartFileSystemTests
     }
 
     [Fact]
+    public void ExamineAllListsEachContainerFirstToLast()
+    {
+        var disk = new Disk(Image());
+        uint cursor = 1; var nodes = new List<uint>();
+        DOS.Error error;
+        while ((error = AmigaSmartFileSystemCore.ExamineAllNext(ref disk, 1, ref cursor, APTR.FromPointer(512))) == DOS.Error.None) nodes.Add(cursor);
+        Assert.Equal(DOS.Error.NoMoreEntries, error);
+        // Docs then Hello: the reverse of ExNext's last-first order.
+        Assert.Equal(new uint[] { 2, 3 }, nodes);
+        cursor = 99; // a vanished entry lists from the start
+        Assert.Equal(DOS.Error.None, AmigaSmartFileSystemCore.ExamineAllNext(ref disk, 1, ref cursor, APTR.FromPointer(512)));
+        Assert.Equal(2u, cursor);
+    }
+
+    [Fact]
     public void SelfReferencingNodeIndexFailsWithinBoundedReads()
     {
         var image = Image();

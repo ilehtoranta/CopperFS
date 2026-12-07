@@ -657,6 +657,16 @@ public static partial class NativeSfsExtension
         return error;
 #endif
     }
+#if COPPERSTART_SFS_STANDALONE
+    /// <summary>The node after cursor in ACTION_EXAMINE_ALL order (see the cores).</summary>
+    public static DOS.Error ExamineAllNext(APTR state, uint directory, ref uint cursor)
+    {
+        var p = new NativeFileSystemPlatform(state);
+        return NativeSfs2Bridge.IsSfs2(state)
+            ? AmigaSmartFileSystemReadOnlyCore.ExamineAllNext(ref p, directory, ref cursor, NativeAmigaFileSystem.Metadata(state))
+            : AmigaSmartFileSystemCore.ExamineAllNext(ref p, directory, ref cursor, NativeAmigaFileSystem.Metadata(state));
+    }
+#endif
     public static bool CountUsed(APTR state, out uint used)
         => InvokeSimple(state, CountUsedOperation, out used, out _);
     public static int Packet(APTR state, APTR packet, DosPacketAction action, out DOS.Error error)

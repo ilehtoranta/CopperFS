@@ -195,6 +195,25 @@ public sealed partial class OriginalHandlerCorrectnessTests
         Assert.True(results["Original"].SequenceEqual(results["Copper"]), "Differs from SmartFilesystem 1.279; see " + root);
     }
 
+    // ACTION_EXAMINE_ALL (ExAllProbe): ED_COMMENT, ED_TYPE across several calls,
+    // ED_OWNER, a parsed pattern and a buffer too small for any record.
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalExAll(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("exall", media, "ExAllProbe", "Create", [""], _ => true, 40);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("exall", media));
+    }
+
+    // ACTION_SERIALIZE_DISK and ACTION_DIE replies (MiscPacketProbe Lifecycle).
+    [SfsReferenceTheory]
+    [InlineData("sfs")] [InlineData("sfs2")]
+    public async System.Threading.Tasks.Task CopperSfsMatchesOriginalLifecyclePackets(string media)
+    {
+        var (_, mismatches) = await CompareWithOriginalSfs("lifecycle", media, "MiscPacketProbe", "Setup", ["Lifecycle"], _ => true, 5);
+        Assert.True(mismatches.Count == 0, "Differs from SmartFilesystem 1.279; see " + SfsReference.Root("lifecycle", media));
+    }
+
     // RENAME_DISK, SET_OWNER, WRITE_PROTECT, CHANGE_MODE and GET/FREE_DISK_FSSM
     // (MiscPacketProbe), then what a remount of the result shows.
     [SfsReferenceTheory]

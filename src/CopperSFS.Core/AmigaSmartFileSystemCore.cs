@@ -736,6 +736,48 @@ public static partial class AmigaSmartFileSystemCore
     // FIB reserved words that let ExNext resume after its entry disappears.
     internal const int ResumeContainerOffset = 248, ResumeOffsetOffset = 252, ResumeNextOffset = 256;
 
+    /// <summary>ACTION_EXAMINE_ALL order: unlike ExNext, SmartFilesystem 1.279 lists
+    /// each container first-to-last (containers in chain order). cursor is the
+    /// previous node (the directory to start); it becomes the next visible entry.
+    /// A cursor no longer in the directory lists from the start.</summary>
+    public static DOS.Error ExamineAllNext<T>(ref T p, uint directory, ref uint cursor, APTR metadata)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        var view = ObjectView(ref p, directory, metadata, out var at, out var lookupError);
+        if (view.IsNull) return lookupError;
+        if ((p.ReadUInt8(view, at + 24) & 128) == 0) return DOS.Error.ObjectWrongType;
+        var blockCount = p.BlockCount; var blockBytes = p.BlockBytes;
+        var first = p.ReadUInt32(view, at + 16);
+        var seen = cursor == directory;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var next = first; var previous = 0u;
+            var containers = new AmigaChainGuard();
+            for (var visited = 0u; next != 0 && visited < blockCount; visited++)
+            {
+                var current = next;
+                if (containers.Repeats(current)) return DOS.Error.DiskNotValidated;
+                view = View(ref p, current, ObjectId, metadata, blockCount);
+                if (view.IsNull || p.ReadUInt32(view, 12) != directory || p.ReadUInt32(view, 20) != previous)
+                    return DOS.Error.DiskNotValidated;
+                for (var pos = 24; pos + 27 <= blockBytes;)
+                {
+                    if (RecordsEnd(ref p, view, pos)) break;
+                    if (!ObjectEnd(ref p, view, pos, (int)blockBytes, out var following)) return DOS.Error.DiskNotValidated;
+                    var node = p.ReadUInt32(view, pos + 4);
+                    if (node == cursor) seen = true;
+                    else if (seen && (p.ReadUInt8(view, pos + 24) & 1) == 0) { cursor = node; return DOS.Error.None; }
+                    pos = following;
+                }
+                previous = current; next = p.ReadUInt32(view, 16);
+            }
+            if (next != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            seen = true;
+        }
+        return DOS.Error.DiskNotValidated;
+    }
+
     // Walk a directory's whole container chain: every container belongs to the
     // directory, names its predecessor, and the chain ends.
     private static bool ContainerChainSound<T>(ref T p, uint directory, uint first, APTR scratch, uint blockCount)

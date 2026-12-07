@@ -856,6 +856,42 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         }
         return DOS.Error.DiskNotValidated;
     }
+    /// <summary>ACTION_EXAMINE_ALL order (see AmigaSmartFileSystemCore.ExamineAllNext):
+    /// records first-to-last within each container, containers in chain order.</summary>
+    public static DOS.Error ExamineAllNext<T>(ref T p, uint directory, ref uint cursor, APTR metadata)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        if (!Open(ref p, metadata, out var v)) return DOS.Error.DiskNotValidated;
+        if (!Object(ref p, v, directory, metadata, false, out var parentImage, out var at) ||
+            !DescribeAt(ref p, v, directory, parentImage, at, out var parent)) return DOS.Error.InvalidLock;
+        if (!parent.Directory) return DOS.Error.ObjectWrongType;
+        var first = p.ReadUInt32(parentImage, at + 16);
+        var seen = cursor == directory;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var block = first; uint previous = 0;
+            var chain = new AmigaChainGuard();
+            for (var visited = 0u; block != 0 && visited < p.BlockCount && !chain.Repeats(block); visited++)
+            {
+                if (!Header(ref p, block, Objects, metadata, v.Format)) return DOS.Error.DiskNotValidated;
+                if (p.ReadUInt32(metadata, 12) != directory || p.ReadUInt32(metadata, 20) != previous) return DOS.Error.DiskNotValidated;
+                for (var pos = 24; pos + 27 + v.Extra <= p.BlockBytes && p.ReadUInt8(metadata, pos + 25 + v.Extra) != 0;)
+                {
+                    if (!Strings(ref p, v, metadata, pos, out var end, out _, out _)) return DOS.Error.DiskNotValidated;
+                    var node = p.ReadUInt32(metadata, pos + 4);
+                    if (node == cursor) seen = true;
+                    else if (seen && (p.ReadUInt8(metadata, pos + 24 + v.Extra) & 1) == 0) { cursor = node; return DOS.Error.None; }
+                    pos = end;
+                }
+                previous = block; block = p.ReadUInt32(metadata, 16);
+            }
+            if (block != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            seen = true;
+        }
+        return DOS.Error.DiskNotValidated;
+    }
+
     public static bool CountUsed<T>(ref T p, APTR metadata, out uint used)
         where T : struct, IAmigaFileSystemPlatform
     {

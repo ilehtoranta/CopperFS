@@ -2211,6 +2211,93 @@ public static partial class NativeAmigaFileSystem
     }
 #endif
 
+#if COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+    // ACTION_EXAMINE_ALL on SFS, as SmartFilesystem 1.279 answers it (measured
+    // by ExAllProbe): ED_NAME..ED_OWNER, anything else 115. Each record is its
+    // fixed part, then (ED_COMMENT and above) the comment, then the name, on a
+    // 4-byte boundary; a record is placed when it fits. eac_LastKey holds the
+    // last consumed node, so the next call resumes after it as ExNext does. A
+    // buffer that cannot hold the first record gets DOSFALSE with 103; the final
+    // batch returns its entries with DOSFALSE and ERROR_NO_MORE_ENTRIES.
+    private static int ExamineAllSmart(APTR state, APTR packet, uint directory, out DOS.Error error)
+    {
+        var p = new NativeFileSystemPlatform(state);
+        var buffer = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument2Offset));
+        var size = unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument3Offset));
+        var type = unchecked((int)APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument4Offset));
+        var control = APTR.FromPointer(APTR.ReadUInt32(packet, NativeDosPacketFieldCodec.Argument5Offset));
+        error = DOS.Error.None;
+        if (!p.IsMapped(control, 16)) { error = DOS.Error.BadNumber; return 0; }
+        APTR.WriteUInt32(control, 0, 0);
+        if (type < 1 || type > 7 || size < 0 || !p.IsMapped(buffer, (uint)size)) { error = DOS.Error.BadNumber; return 0; }
+        // ED_NAME..ED_PROTECTION add a longword each; ED_DATE three, then one each.
+        var fixedBytes = type <= 4 ? 4 + type * 4 : 4 + type * 4 + 8;
+        var pattern = APTR.FromPointer(APTR.ReadUInt32(control, 8));
+        var hook = APTR.ReadUInt32(control, 12);
+        var fib = Bitmap(state);
+        var hookType = APTR.FromPointer(fib.Raw + FileInfoBlock.SizeInBytes);
+        if (hook != 0 && global::Amiga.Utility.UtilityLibraryBase.IsNull)
+            global::Amiga.Utility.UtilityLibraryBase = global::Amiga.Exec.OpenLibraryRaw("utility.library", 37);
+        var last = APTR.ReadUInt32(control, 4);
+        var cursor = last == 0 ? directory : last;
+        var at = 0; uint entries = 0; var previous = APTR.Null;
+        while (true)
+        {
+            var next = NativeSfsExtension.ExamineAllNext(state, directory, ref cursor);
+            if (next == DOS.Error.None && !NativeSfsExtension.Examine(state, cursor, fib)) next = DOS.Error.DiskNotValidated;
+            if (next != DOS.Error.None)
+            {
+                APTR.WriteUInt32(control, 0, entries);
+                error = next;
+                return 0;
+            }
+            var nameLength = APTR.ReadUInt8(fib, 8);
+            var commentLength = type >= 6 ? APTR.ReadUInt8(fib, 144) + 1 : 0;
+            var bytes = (fixedBytes + commentLength + nameLength + 1 + 3) & ~3;
+            if (bytes > size - at)
+            {
+                APTR.WriteUInt32(control, 0, entries);
+                if (entries != 0) return -1;
+                error = DOS.Error.NoFreeStore;
+                return 0;
+            }
+            var record = APTR.FromPointer(buffer.Raw + (uint)at);
+            var comment = APTR.FromPointer(record.Raw + (uint)fixedBytes);
+            var text = APTR.FromPointer(comment.Raw + (uint)commentLength);
+            for (var i = 0; i < nameLength; i++) APTR.WriteUInt8(text, i, APTR.ReadUInt8(fib, 9 + i));
+            APTR.WriteUInt8(text, nameLength, 0);
+            // The entry is consumed whether or not the match string or hook keep it.
+            APTR.WriteUInt32(control, 4, cursor);
+            if (pattern.IsNotNull && global::Amiga.DOS.MatchPatternNoCase(CString.FromPointer(pattern.Raw), CString.FromPointer(text.Raw)) == 0)
+                continue;
+            APTR.WriteUInt32(record, 0, 0);
+            APTR.WriteUInt32(record, 4, text.Raw);
+            if (type >= 2) APTR.WriteUInt32(record, 8, APTR.ReadUInt32(fib, 4));
+            if (type >= 3) APTR.WriteUInt32(record, 12, APTR.ReadUInt32(fib, 124));
+            if (type >= 4) APTR.WriteUInt32(record, 16, APTR.ReadUInt32(fib, 116));
+            if (type >= 5)
+                for (var i = 0; i < 12; i += 4) APTR.WriteUInt32(record, 20 + i, APTR.ReadUInt32(fib, 132 + i));
+            if (type >= 6)
+            {
+                for (var i = 0; i < commentLength - 1; i++) APTR.WriteUInt8(comment, i, APTR.ReadUInt8(fib, 145 + i));
+                APTR.WriteUInt8(comment, commentLength - 1, 0);
+                APTR.WriteUInt32(record, 32, comment.Raw);
+            }
+            if (type >= 7)
+            {
+                APTR.WriteUInt16(record, 36, APTR.ReadUInt16(fib, 224));
+                APTR.WriteUInt16(record, 38, APTR.ReadUInt16(fib, 226));
+            }
+            APTR.WriteUInt32(hookType, 0, (uint)type);
+            if (hook != 0 && global::Amiga.Utility.CallHookPkt(hook, hookType.Raw, record.Raw) == 0) continue;
+            if (previous.IsNotNull) APTR.WriteUInt32(previous, 0, record.Raw);
+            previous = record;
+            entries++;
+            at += bytes;
+        }
+    }
+#endif
+
     // ACTION_MAKE_LINK: Arg1 directory lock, Arg2 BSTR name, Arg3 the object's
     // lock (LINK_HARD, Arg4 0) or a C string target (LINK_SOFT, Arg4 1).
     private static int MakeLinkPacket(APTR state, APTR packet, out DOS.Error error)
@@ -3863,6 +3950,18 @@ public static partial class NativeAmigaFileSystem
             case DosPacketAction.ExamineAllEnd:
                 // The position lives in the caller's ExAllControl; nothing to release.
                 result = -1;
+                break;
+#elif COPPERSTART_SFS_STANDALONE && COPPERSTART_SMART_ONLY
+            case DosPacketAction.ExamineAll:
+                if (key == 0) { error = DOS.Error.InvalidLock; break; }
+                result = ExamineAllSmart(state, packet, key, out error);
+                break;
+            case DosPacketAction.ExamineAllEnd:
+                result = -1;
+                break;
+            // SmartFilesystem 1.279 refuses ACTION_SERIALIZE_DISK with 202.
+            case (DosPacketAction)4200:
+                error = DOS.Error.ObjectInUse;
                 break;
 #endif
             case DosPacketAction.ReadLink:

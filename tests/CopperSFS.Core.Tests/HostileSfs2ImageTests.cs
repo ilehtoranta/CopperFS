@@ -11,6 +11,20 @@ public sealed partial class Sfs2ReadOnlyTests
     private delegate void DiskOperation(ref Disk disk);
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExamineAllListsEachContainerFirstToLastSkippingHidden(bool sfs2)
+    {
+        var disk = new Disk(Image(sfs2));
+        uint cursor = 1; var nodes = new List<uint>();
+        DOS.Error error;
+        while ((error = AmigaSmartFileSystemReadOnlyCore.ExamineAllNext(ref disk, 1, ref cursor, Meta)) == DOS.Error.None) nodes.Add(cursor);
+        Assert.Equal(DOS.Error.NoMoreEntries, error);
+        Assert.Equal(new uint[] { 7, 9 }, nodes); // .recycled (2) is hidden
+        Assert.Equal(0, disk.Writes);
+    }
+
+    [Theory]
     [InlineData("node-self")]
     [InlineData("extent-cycle")]
     [InlineData("container-cycle")]
