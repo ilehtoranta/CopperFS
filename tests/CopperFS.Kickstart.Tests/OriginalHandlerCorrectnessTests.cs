@@ -303,9 +303,10 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
                 observe?.Invoke(value, busCycle, discard?.ReadCommands ?? hook.ReadCommands,
                     discard?.WriteCommands ?? hook.WriteCommands, discard?.Flushes ?? hook.Flushes);
             };
-            for (var frame = 0; frame < 100000 && watch.Elapsed < TimeSpan.FromMinutes(10) && !done && !failed; frame++)
+            for (var frame = 0; frame < 100000 && !done && !failed; frame++)
             {
                 if (writeProfiler == null) machine.ExecuteFrame(); else writeProfiler.ExecuteFrame();
+                hook.Frame(machine);
                 if (hook.CutAfterFrame) throw new PowerCut();
             }
             frames = machine.CompletedFrames; pc = machine.Cpu.ProgramCounter;
@@ -360,12 +361,16 @@ public sealed partial class OriginalHandlerCorrectnessTests(ITestOutputHelper ou
         entry.StartsWith("IdleProbe::", StringComparison.Ordinal) || entry.StartsWith("DateStampProbe::", StringComparison.Ordinal) ||
         entry.StartsWith("ErrorCodeProbe::", StringComparison.Ordinal) || entry.StartsWith("FibProbe::", StringComparison.Ordinal) ||
         entry.StartsWith("ExAllProbe::", StringComparison.Ordinal) || entry.StartsWith("MiscPacketProbe::", StringComparison.Ordinal) ||
-        entry.StartsWith("LongNameProbe::", StringComparison.Ordinal);
+        entry.StartsWith("LongNameProbe::", StringComparison.Ordinal) || entry.StartsWith("PendingTrimProbe::", StringComparison.Ordinal) ||
+        // SFS reference-lane probes (SfsReferenceTests): SfsXxxProbe::.
+        entry.StartsWith("Sfs", StringComparison.Ordinal) && entry.Contains("Probe::", StringComparison.Ordinal);
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
     private class WritableHook(Action<FileStream>? afterFlush = null) : IAmigaHardfileIoHook
     {
         public virtual bool CutAfterFrame => false;
+        // Called after every emulated frame, e.g. to type at a requester.
+        public virtual void Frame(CopperMod.Amiga.Lightweight.LightweightA500Machine machine) { }
         public int ReadCommands, WriteCommands, Writes, Flushes;
         public long ReadBytes, WriteBytes;
         public Action<ushort>? CommandObserved;

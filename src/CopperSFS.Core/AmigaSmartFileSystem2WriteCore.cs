@@ -27,12 +27,21 @@ public static partial class AmigaSmartFileSystem2WriteCore
         public long FreeDelta;
         // PreserveBitmap remains for caller compatibility; object moves now preserve Data.
         public bool CaseSensitive, PreserveBitmap, JournalActive;
+        /// <summary>When set, new objects and the directories whose entries change
+        /// are dated Now (seconds since 1978), as SmartFilesystem 1.279 does.</summary>
+        public bool StampTime;
+        public uint Now;
         public DOS.Error Error;
         // Only ExecuteTrst enables this while writing to its private RAM overlay.
         internal bool RedoStaging, GroupStaging;
         internal APTR GroupBase;
         internal uint FreedFirst, FreedCount;
         internal bool TrackFrees;
+        // Set by CommitTrst once its log is published on the device.
+        internal bool Published;
+        // .recycled (node 2): enabled by root flag 64; counter changes for Finish.
+        internal bool Recycling, RecycleMove;
+        internal long RecycledFilesDelta, RecycledBlocksDelta;
     }
 
     public struct Request
@@ -40,6 +49,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
         public uint Directory, Node, Length;
         public ulong Position;
         public APTR Name, Buffer;
+        /// <summary>Create a soft link to this C string (LinkLength bytes) instead of a file.</summary>
+        public APTR LinkTarget;
+        public uint LinkLength;
     }
 
     private static bool Fail(ref Work w, DOS.Error error) { w.Error = error; return false; }
@@ -70,7 +82,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         found = false;
         var entry = w.JournalHead;
-        for (var guard = 0u; entry != 0 && guard < p.BlockCount; guard++)
+        var cycle1 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < p.BlockCount && !cycle1.Repeats(entry); guard++)
         {
             var descriptor = Sfs2Layout.View(ref p, entry, UndoId, w.Journal);
             if (descriptor.IsNull)
@@ -87,7 +100,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         found = false;
         var entry = w.JournalHead;
-        for (var guard = 0u; entry != 0 && guard < p.BlockCount; guard++)
+        var cycle2 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < p.BlockCount && !cycle2.Repeats(entry); guard++)
         {
             var descriptor = Sfs2Layout.View(ref p, entry, UndoId, w.Journal);
             if (descriptor.IsNull)
@@ -103,7 +117,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         free = true;
         var entry = w.JournalHead;
-        for (var guard = 0u; entry != 0 && guard < p.BlockCount; guard++)
+        var cycle3 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < p.BlockCount && !cycle3.Repeats(entry); guard++)
         {
             var descriptor = Sfs2Layout.View(ref p, entry, UndoId, w.Journal);
             if (descriptor.IsNull)
@@ -213,7 +228,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
             if (p.ReadUInt32(w.Journal) == NativeRedoId)
                 return ReplayNative(ref p, ref w, marker, entry);
         }
-        for (var guard = 0u; entry != 0 && guard < p.BlockCount; guard++)
+        var cycle4 = new AmigaChainGuard();
+        for (var guard = 0u; entry != 0 && guard < p.BlockCount && !cycle4.Repeats(entry); guard++)
         {
             if (!Sfs2Layout.Block(ref p, entry, UndoId, w.Journal))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
@@ -267,6 +283,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         w.FreedCount = 0; w.TrackFrees = p.TracksFreedRanges;
         w.Error = DOS.Error.None; w.FreeDelta = 0; w.PreserveBitmap = false;
+        w.RecycledFilesDelta = w.RecycledBlocksDelta = 0;
         w.JournalActive = false; w.JournalHead = 0; w.AdminReservation = 0;
         if (p.WriteProtected()) return Fail(ref w, DOS.Error.DiskWriteProtected);
         if (p.Sfs2Context.IsNotNull)
@@ -277,6 +294,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         w.BitmapBase = p.ReadUInt32(w.Meta, 96); w.AdminContainer = p.ReadUInt32(w.Meta, 100);
         w.RootContainer = p.ReadUInt32(w.Meta, 104); w.ExtentRoot = p.ReadUInt32(w.Meta, 108);
         w.NodeRoot = p.ReadUInt32(w.Meta, 112); w.CaseSensitive = (p.ReadUInt8(w.Meta, 20) & 128) != 0;
+        w.Recycling = (p.ReadUInt8(w.Meta, 20) & 64) != 0;
         if (w.BitmapBase == 0 || w.AdminContainer == 0 || w.RootContainer == 0 ||
             w.ExtentRoot == 0 || w.NodeRoot == 0 ||
             !Read(ref p, ref w, w.RootContainer + 2, TransactionOk, w.Meta))
@@ -308,13 +326,19 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         if (w.Error != DOS.Error.None) return false;
         if (w.FreedCount != 0) { p.ObserveFreedRange(w.FreedFirst, w.FreedCount); w.FreedCount = 0; }
-        if (w.FreeDelta != 0)
+        if (w.FreeDelta != 0 || w.RecycledFilesDelta != 0 || w.RecycledBlocksDelta != 0)
         {
             if (!EditScalarMetadata(ref p, ref w, w.RootContainer, ObjectId, w.Meta, out var edit)) return false;
             var oldFree = p.ReadUInt32(edit.Image, (int)p.BlockBytes - 28);
             var updated = (long)oldFree + w.FreeDelta;
-            if (updated < 0 || updated > p.BlockCount) return RejectMetadata(ref p, ref w, ref edit);
-            Scalar32(ref p, ref edit, (int)p.BlockBytes - 28, (uint)updated);
+            // .recycled block and file counters, as SmartFilesystem 1.279 keeps them.
+            var blocks = (long)p.ReadUInt32(edit.Image, (int)p.BlockBytes - 36) + w.RecycledBlocksDelta;
+            var files = (long)p.ReadUInt32(edit.Image, (int)p.BlockBytes - 32) + w.RecycledFilesDelta;
+            if (updated < 0 || updated > p.BlockCount || blocks < 0 || blocks > p.BlockCount || files < 0 || files > uint.MaxValue)
+                return RejectMetadata(ref p, ref w, ref edit);
+            if (w.FreeDelta != 0) Scalar32(ref p, ref edit, (int)p.BlockBytes - 28, (uint)updated);
+            if (w.RecycledBlocksDelta != 0) Scalar32(ref p, ref edit, (int)p.BlockBytes - 36, (uint)blocks);
+            if (w.RecycledFilesDelta != 0) Scalar32(ref p, ref edit, (int)p.BlockBytes - 32, (uint)files);
             if (!PublishMetadata(ref p, ref w, w.RootContainer, ref edit)) return false;
         }
         if (w.RedoStaging) return true;
@@ -407,7 +431,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         var container = w.AdminContainer;
         var tail = 0u; var emptyContainer = 0u; var emptyOffset = 0;
-        for (var guard = 0u; container != 0 && guard < p.BlockCount; guard++)
+        var cycle5 = new AmigaChainGuard();
+        for (var guard = 0u; container != 0 && guard < p.BlockCount && !cycle5.Repeats(container); guard++)
         {
             if (!Read(ref p, ref w, container, AdminId, w.Meta)) return 0;
             for (var at = 24; at + 8 <= p.BlockBytes; at += 8)
@@ -508,7 +533,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
             }
             r.Name = APTR.FromPointer(r.Name.Raw + segment); r.Length -= segment;
         }
-        if (r.Length == 0 || r.Length > 107) return Fail(ref w, DOS.Error.InvalidComponentName);
+        if (r.Length == 0) return Fail(ref w, DOS.Error.InvalidComponentName);
+        // SmartFilesystem 1.279 stores the first 107 characters of a longer name.
+        if (r.Length > AmigaSmartFileSystemCore.MaxNameLength) r.Length = AmigaSmartFileSystemCore.MaxNameLength;
         for (var i = 0u; i < r.Length; i++)
         {
             var value = p.ReadUInt8(r.Name, (int)i);
@@ -691,7 +718,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
 
     private static bool InsertObject<T>(ref T p, ref Work w, ref Request r, bool directory, uint node,
         APTR preserved, int preservedAt, APTR comment, uint commentLength,
-        out uint container, out uint hashTable)
+        out uint container, out uint hashTable, uint linkBlock = 0)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         container = hashTable = 0;
@@ -739,9 +766,10 @@ public static partial class AmigaSmartFileSystem2WriteCore
         for (var i = 0; i < entryBytes; i++) p.WriteUInt8(w.Meta, at + i, 0);
         if (preserved.IsNotNull)
             for (var i = 0; i < 27; i++) p.WriteUInt8(w.Meta, at + i, p.ReadUInt8(preserved, preservedAt + i));
-        else p.WriteUInt32(w.Meta, at + 8, 15);
+        else { p.WriteUInt32(w.Meta, at + 8, 15); if (w.StampTime) p.WriteUInt32(w.Meta, at + 22, w.Now); }
         p.WriteUInt32(w.Meta, at + 4, node);
-        if (preserved.IsNull) p.WriteUInt8(w.Meta, at + 26, directory ? (byte)128 : (byte)0);
+        if (preserved.IsNull) p.WriteUInt8(w.Meta, at + 26, directory ? (byte)128 : linkBlock != 0 ? (byte)64 : (byte)0);
+        if (linkBlock != 0) p.WriteUInt32(w.Meta, at + 12, linkBlock);
         for (var i = 0u; i < r.Length; i++) p.WriteUInt8(w.Meta, at + 27 + (int)i, p.ReadUInt8(r.Name, (int)i));
         for (var i = 0u; i < commentLength; i++)
             p.WriteUInt8(w.Meta, at + 28 + (int)r.Length + (int)i, p.ReadUInt8(comment, (int)i));
@@ -751,7 +779,10 @@ public static partial class AmigaSmartFileSystem2WriteCore
     public static bool Create<T>(ref T p, ref Work w, ref Request r, bool directory)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
+        if (r.LinkLength != 0 && (directory || r.LinkLength > p.BlockBytes - 25 || !p.IsMapped(r.LinkTarget, r.LinkLength)))
+            return Fail(ref w, directory || r.LinkLength <= p.BlockBytes - 25 ? DOS.Error.BadNumber : DOS.Error.LineTooLong);
         if (!Prepare(ref p, ref w) || !Parent(ref p, ref w, ref r)) return false;
+        if (w.Recycling && r.Directory == RecycledNode) return Fail(ref w, DOS.Error.ObjectInUse);
         var existing = Sfs2Layout.Resolve(ref p, r.Directory, r.Name, r.Length, w.Meta, out var error);
         if (existing != 0) return Fail(ref w, DOS.Error.ObjectExists);
         if (error != DOS.Error.ObjectNotFound) return Fail(ref w, error);
@@ -766,8 +797,19 @@ public static partial class AmigaSmartFileSystem2WriteCore
             if (w.Error != DOS.Error.None || !GrowNodeRoot(ref p, ref w) ||
                 !FindFreeNode(ref p, ref w, out node, out leaf, out slot)) return false;
         }
+        var linkBlock = 0u;
+        if (r.LinkLength != 0 && !directory)
+        {
+            // SmartFilesystem 1.279 SLNK: parent node at 12, target text at 24.
+            linkBlock = AllocateAdmin(ref p, ref w);
+            if (linkBlock == 0) return false;
+            p.Clear(w.Data, p.BlockBytes);
+            p.WriteUInt32(w.Data, 0, AmigaSmartFileSystemWriteCore.SoftLinkId); p.WriteUInt32(w.Data, 8, linkBlock); p.WriteUInt32(w.Data, 12, node);
+            for (var i = 0u; i < r.LinkLength; i++) p.WriteUInt8(w.Data, 24 + (int)i, p.ReadUInt8(r.LinkTarget, (int)i));
+            if (!Put(ref p, ref w, linkBlock, w.Data)) return false;
+        }
         if (!InsertObject(ref p, ref w, ref r, directory, node, APTR.Null, 0, APTR.Null, 0,
-            out var container, out var hashTable)) return false;
+            out var container, out var hashTable, linkBlock)) return false;
         var hash = Hash(ref p, ref w, r.Name, r.Length);
         var oldHead = 0u;
         var hashOffset = 0;
@@ -788,7 +830,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.WriteUInt32(w.Meta, hashOffset, node);
             if (!Put(ref p, ref w, hashTable, w.Meta)) return false;
         }
-        if (!Finish(ref p, ref w)) return false;
+        if (!StampObject(ref p, ref w, r.Directory) || !Finish(ref p, ref w)) return false;
         r.Node = node; return true;
     }
 
@@ -798,7 +840,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         diskBlock = lastKey = lastSize = 0;
         var key = first; var start = 0ul;
-        for (var guard = 0u; key != 0 && guard < p.BlockCount; guard++)
+        var cycle6 = new AmigaChainGuard();
+        for (var guard = 0u; key != 0 && guard < p.BlockCount && !cycle6.Repeats(key); guard++)
         {
             if (!Sfs2Layout.Extent(ref p, w.ExtentRoot, key, w.Meta, out var count, out var next))
                 return Fail(ref w, DOS.Error.DiskNotValidated);
@@ -813,7 +856,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         leaf = w.ExtentRoot;
-        for (var depth = 0u; depth < p.BlockCount; depth++)
+        for (var depth = 0u; depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             if (!Read(ref p, ref w, leaf, TreeId, w.Meta)) return false;
             var count = p.ReadUInt16(w.Meta, 12); var isLeaf = p.ReadUInt8(w.Meta, 14) != 0;
@@ -1050,7 +1093,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     private static bool FreeFile<T>(ref T p, ref Work w, uint first)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
-        for (var guard = 0u; first != 0 && guard < p.BlockCount; guard++)
+        var cycle7 = new AmigaChainGuard();
+        for (var guard = 0u; first != 0 && guard < p.BlockCount && !cycle7.Repeats(first); guard++)
         {
             if (!RemoveExtent(ref p, ref w, first, out var next)) return false;
             first = next;
@@ -1085,11 +1129,13 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         leaf = w.NodeRoot; slot = 0;
         var shift = 1;
-        for (var depth = 0u; depth < p.BlockCount; depth++)
+        var parentStride = uint.MaxValue;
+        for (var depth = 0u; depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             if (!Read(ref p, ref w, leaf, NodeId, buffer)) return false;
             var first = p.ReadUInt32(buffer, 12); var stride = p.ReadUInt32(buffer, 16);
-            if (stride == 0 || node < first) return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (stride == 0 || stride >= parentStride || node < first) return Fail(ref w, DOS.Error.DiskNotValidated);
+            parentStride = stride;
             var index = (node - first) / stride;
             if (stride == 1)
             {
@@ -1108,6 +1154,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         if (!NodeSlot(ref p, ref w, node, w.Data, out _, out var nodeAt)) return false;
         var successor = p.ReadUInt32(w.Data, nodeAt + 4);
+        // Unlink from the chain the stored hash16 selects (see the classic writer).
+        hash = p.ReadUInt16(w.Data, nodeAt + 8);
         if (!Sfs2Layout.Object(ref p, parent, w.Meta, out var at))
             return Fail(ref w, DOS.Error.DiskNotValidated);
         var table = p.ReadUInt32(w.Meta, at + 12);
@@ -1120,7 +1168,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.WriteUInt32(w.Meta, hashAt, successor);
             return Put(ref p, ref w, table, w.Meta);
         }
-        for (var guard = 0u; current != 0 && guard < p.BlockCount; guard++)
+        var cycle8 = new AmigaChainGuard();
+        for (var guard = 0u; current != 0 && guard < p.BlockCount && !cycle8.Repeats(current); guard++)
         {
             if (!NodeSlot(ref p, ref w, current, w.Data, out var leaf, out var slot)) return false;
             var next = p.ReadUInt32(w.Data, slot + 4);
@@ -1138,7 +1187,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         var container = w.AdminContainer;
-        for (var guard = 0u; container != 0 && guard < p.BlockCount; guard++)
+        var cycle9 = new AmigaChainGuard();
+        for (var guard = 0u; container != 0 && guard < p.BlockCount && !cycle9.Repeats(container); guard++)
         {
             if (!Read(ref p, ref w, container, AdminId, w.Meta)) return false;
             for (var at = 24; at + 8 <= p.BlockBytes; at += 8)
@@ -1230,10 +1280,20 @@ public static partial class AmigaSmartFileSystem2WriteCore
         while (at + 27 + nameLength < p.BlockBytes && p.ReadUInt8(w.Meta, at + 27 + (int)nameLength) != 0)
             nameLength++;
         var hash = Hash(ref p, ref w, APTR.FromPointer(w.Meta.Raw + (uint)at + 27), nameLength);
+        if ((bits & (128 | 64)) == 0 && w.Recycling)
+        {
+            // SmartFilesystem 1.279 moves deleted files into .recycled; files
+            // deleted there are gone for good. CSUN writes have no free
+            // scratch for the generated name and delete permanently.
+            if (parent != RecycledNode && w.RedoStaging) return RecycleFile(ref p, ref w, node, at, nameLength);
+            if (parent == RecycledNode && !CountRecycled(ref p, ref w, node, -1)) return false;
+            if (!Sfs2Layout.Object(ref p, node, w.Meta, out at)) return Fail(ref w, DOS.Error.DiskNotValidated);
+        }
         if ((bits & 128) != 0)
         {
             var block = first;
-            for (var guard = 0u; block != 0 && guard < p.BlockCount; guard++)
+            var cycle10 = new AmigaChainGuard();
+            for (var guard = 0u; block != 0 && guard < p.BlockCount && !cycle10.Repeats(block); guard++)
             {
                 if (!Read(ref p, ref w, block, ObjectId, w.Data) || !ContainerEnd(ref p, ref w, w.Data, out var end)) return false;
                 if (end != 24) return Fail(ref w, DOS.Error.DirectoryNotEmpty);
@@ -1241,7 +1301,6 @@ public static partial class AmigaSmartFileSystem2WriteCore
             }
             if (block != 0) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
-        else if ((bits & 64) != 0) return Fail(ref w, DOS.Error.ObjectWrongType);
         if (!Begin(ref p, ref w)) return false;
         if ((bits & 128) != 0)
         {
@@ -1255,13 +1314,58 @@ public static partial class AmigaSmartFileSystem2WriteCore
             }
             if (directoryHash != 0 && !FreeAdmin(ref p, ref w, directoryHash)) return false;
         }
+        else if ((bits & 64) != 0) { if (first != 0 && !FreeAdmin(ref p, ref w, first)) return false; }
         else if (!FreeFile(ref p, ref w, first)) return false;
         if (!RemoveHash(ref p, ref w, parent, node, hash) ||
             !NodeSlot(ref p, ref w, node, w.Data, out var leafBlock, out var nodeSlot)) return false;
         p.WriteUInt32(w.Data, nodeSlot, 0); p.WriteUInt32(w.Data, nodeSlot + 4, 0); p.WriteUInt16(w.Data, nodeSlot + 8, 0);
         return Put(ref p, ref w, leafBlock, w.Data) &&
             UpdateNodeFullness(ref p, ref w, w.NodeRoot, node, 0, out _) &&
-            ExciseObject(ref p, ref w, objectContainer, at, node) && Finish(ref p, ref w);
+            ExciseObject(ref p, ref w, objectContainer, at, node) && StampObject(ref p, ref w, parent) && Finish(ref p, ref w);
+    }
+
+    private const uint RecycledNode = 2;
+
+    // Adjust the .recycled counters by one file of this object's size.
+    private static bool CountRecycled<T>(ref T p, ref Work w, uint node, int files)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (!Sfs2Layout.Describe(ref p, node, w.Data, out var size, out var directory, out _)) return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (directory) return true;
+        var blocks = AmigaSfsGeometryMath.DivRem(size, p.BlockBytes, out var remainder) + (remainder != 0 ? 1u : 0u);
+        w.RecycledFilesDelta += files; w.RecycledBlocksDelta += files * (long)blocks;
+        return true;
+    }
+
+    // Move a deleted file into .recycled under its name, or with a $AAA..
+    // collision suffix (stem of 96 characters), as SmartFilesystem 1.279 does.
+    // The name is built in the journal scratch, unused while staging TRST.
+    private static bool RecycleFile<T>(ref T p, ref Work w, uint node, int at, uint nameLength)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        var name = w.Journal;
+        var stem = nameLength > 96 ? 96u : nameLength;
+        for (var i = 0u; i < stem; i++) p.WriteUInt8(name, (int)i, p.ReadUInt8(w.Meta, at + 27 + (int)i));
+        for (var attempt = 0u; attempt <= 4096; attempt++)
+        {
+            var length = stem;
+            if (attempt != 0)
+            {
+                p.WriteUInt8(name, (int)stem, (byte)'$');
+                for (var digit = 1; digit <= 3; digit++)
+                    p.WriteUInt8(name, (int)stem + digit, (byte)('A' + (((attempt - 1) >> ((3 - digit) * 4)) & 15)));
+                length += 4;
+            }
+            var found = Sfs2Layout.Resolve(ref p, RecycledNode, name, length, w.Data, out var error);
+            if (found != 0) continue;
+            if (error != DOS.Error.ObjectNotFound) return Fail(ref w, error);
+            var request = new Request { Node = node, Directory = RecycledNode, Name = name, Length = length };
+            w.RecycleMove = true;
+            var moved = Rename(ref p, ref w, ref request);
+            w.RecycleMove = false;
+            return moved;
+        }
+        return Fail(ref w, DOS.Error.ObjectExists);
     }
 
     public static bool Rename<T>(ref T p, ref Work w, ref Request r)
@@ -1269,6 +1373,14 @@ public static partial class AmigaSmartFileSystem2WriteCore
     {
         if (r.Node == Sfs2Layout.RootNode) return Fail(ref w, DOS.Error.ObjectInUse);
         if (!Prepare(ref p, ref w) || !Parent(ref p, ref w, ref r)) return false;
+        if (w.Recycling && r.Node == RecycledNode) return Fail(ref w, DOS.Error.ObjectInUse);
+        if (w.Recycling && r.Directory == RecycledNode && !w.RecycleMove) return Fail(ref w, DOS.Error.ObjectInUse);
+        if (w.Recycling)
+        {
+            if (!Sfs2Layout.Describe(ref p, r.Node, w.Meta, out _, out _, out var from)) return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (w.RecycleMove && !CountRecycled(ref p, ref w, r.Node, 1)) return false;
+            if (!w.RecycleMove && from == RecycledNode && r.Directory != RecycledNode && !CountRecycled(ref p, ref w, r.Node, -1)) return false;
+        }
         var existing = Sfs2Layout.Resolve(ref p, r.Directory, r.Name, r.Length, w.Meta, out var error);
         if (existing != 0 && existing != r.Node) return Fail(ref w, DOS.Error.ObjectExists);
         if (existing == 0 && error != DOS.Error.ObjectNotFound) return Fail(ref w, error);
@@ -1291,7 +1403,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (directory)
         {
             var ancestor = r.Directory;
-            for (var guard = 0u; ancestor != Sfs2Layout.RootNode && guard < p.BlockCount; guard++)
+            var cycle11 = new AmigaChainGuard();
+            for (var guard = 0u; ancestor != Sfs2Layout.RootNode && guard < p.BlockCount && !cycle11.Repeats(ancestor); guard++)
             {
                 if (ancestor == r.Node) return Fail(ref w, DOS.Error.ObjectInUse);
                 if (!Sfs2Layout.Describe(ref p, ancestor, w.Meta, out _, out _, out ancestor))
@@ -1325,14 +1438,27 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.WriteUInt32(w.Meta, hashAt, r.Node);
             if (!Put(ref p, ref w, hashTable, w.Meta)) return false;
         }
+        if (!StampObject(ref p, ref w, oldParent) || (r.Directory != oldParent && !StampObject(ref p, ref w, r.Directory))) return false;
         return Finish(ref p, ref w);
+    }
+
+    // Date a directory whose entries changed, inside the open transaction.
+    private static bool StampObject<T>(ref T p, ref Work w, uint node)
+        where T : struct, IAmigaWritableFileSystemPlatform
+    {
+        if (!w.StampTime) return true;
+        if (!Sfs2Layout.Object(ref p, node, w.Meta, out var at)) return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (p.ReadUInt32(w.Meta, at + 22) == w.Now) return true;
+        p.WriteUInt32(w.Meta, at + 22, w.Now);
+        return Put(ref p, ref w, p.ReadUInt32(w.Meta, 8), w.Meta);
     }
 
     public static bool SetMetadata<T>(ref T p, ref Work w, ref Request r, DosPacketAction action)
         where T : struct, IAmigaWritableFileSystemPlatform
     {
+        if (action == DosPacketAction.RenameDisk) return Relabel(ref p, ref w, r.Name, r.Length);
         if (action != DosPacketAction.SetProtection && action != DosPacketAction.SetDate &&
-            action != DosPacketAction.SetComment) return Fail(ref w, DOS.Error.ActionNotKnown);
+            action != DosPacketAction.SetComment && action != DosPacketAction.SetOwner) return Fail(ref w, DOS.Error.ActionNotKnown);
         if (action == DosPacketAction.SetComment && r.Length > 79) return Fail(ref w, DOS.Error.CommentTooBig);
         if (action == DosPacketAction.SetDate && !p.IsMapped(r.Buffer, 12)) return Fail(ref w, DOS.Error.BadNumber);
         if (action == DosPacketAction.SetComment && !p.IsMapped(r.Buffer, r.Length)) return Fail(ref w, DOS.Error.BadNumber);
@@ -1341,6 +1467,15 @@ public static partial class AmigaSmartFileSystem2WriteCore
                 if (p.ReadUInt8(r.Buffer, (int)i) == 0) return Fail(ref w, DOS.Error.BadNumber);
         if (!Prepare(ref p, ref w) || !Sfs2Layout.Object(ref p, r.Node, w.Meta, out var at))
             return Fail(ref w, DOS.Error.DiskNotValidated);
+        if (action == DosPacketAction.SetOwner)
+        {
+            // UID << 16 | GID (Request.Position) in the record's first word.
+            if (r.Position > uint.MaxValue) return Fail(ref w, DOS.Error.BadNumber);
+            if (p.ReadUInt32(w.Meta, at) == (uint)r.Position) return true;
+            if (!Begin(ref p, ref w) || !Sfs2Layout.Object(ref p, r.Node, w.Meta, out at)) return false;
+            p.WriteUInt32(w.Meta, at, (uint)r.Position);
+            return Put(ref p, ref w, p.ReadUInt32(w.Meta, 8), w.Meta) && Finish(ref p, ref w);
+        }
         if (action == DosPacketAction.SetProtection)
         {
             if (r.Position > uint.MaxValue) return Fail(ref w, DOS.Error.BadNumber);
@@ -1553,7 +1688,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (newBlocks < oldBlocks)
         {
             var current = first; var start = 0ul;
-            for (var guard = 0u; current != 0 && guard < p.BlockCount; guard++)
+            var cycle12 = new AmigaChainGuard();
+            for (var guard = 0u; current != 0 && guard < p.BlockCount && !cycle12.Repeats(current); guard++)
             {
                 if (!Sfs2Layout.Extent(ref p, w.ExtentRoot, current, w.Meta,
                     out var count, out var next)) return Fail(ref w, DOS.Error.DiskNotValidated);

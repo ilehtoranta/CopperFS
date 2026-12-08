@@ -7,7 +7,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
     public enum TrstOperation
     {
         Write, CreateFile, CreateDirectory, Remove, Rename, Resize, Truncate,
-        SetProtection, SetComment, SetDate
+        SetProtection, SetComment, SetDate, SetOwner, Relabel
     }
 
     /// <summary>
@@ -31,7 +31,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         w.Error = DOS.Error.None;
         // A native operation's compressed payload length is a UWORD. Bound the
         // worst case (one literal-run code per 64 longs) before doing any I/O.
-        if (bytes < 512 || bytes > 32768 || operation < TrstOperation.Write || operation > TrstOperation.SetDate)
+        if (bytes < 512 || bytes > 32768 || operation < TrstOperation.Write || operation > TrstOperation.Relabel)
             return Fail(ref w, DOS.Error.BadNumber);
         if (stagingBuffer.IsNull || stagingBytes < bytes + 20 || !p.IsMapped(stagingBuffer, stagingBytes) ||
             w.Meta.IsNull || !p.IsMapped(w.Meta, bytes) || w.Data.IsNull || !p.IsMapped(w.Data, bytes) ||
@@ -85,6 +85,8 @@ public static partial class AmigaSmartFileSystem2WriteCore
             TrstOperation.SetProtection => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetProtection),
             TrstOperation.SetComment => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetComment),
             TrstOperation.SetDate => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetDate),
+            TrstOperation.SetOwner => SetMetadata(ref p, ref w, ref r, DosPacketAction.SetOwner),
+            TrstOperation.Relabel => SetMetadata(ref p, ref w, ref r, DosPacketAction.RenameDisk),
             _ => false
         };
     }
@@ -334,8 +336,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
             // though the native platform can elide an already-clean flush.
             // Together with the home and clean barriers below all four stages
             // remain ordered. No additional staging or persistent state.
-            if (!p.Flush() || !TrstWriteImage(ref p, marker, w.Journal) || !p.Flush())
-                return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (!p.Flush() || !TrstWriteImage(ref p, marker, w.Journal)) return Fail(ref w, DOS.Error.DiskNotValidated);
+            w.Published = true;
+            if (!p.Flush()) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
         else
         {
@@ -343,7 +346,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
             p.Clear(w.Meta, p.BlockBytes);
             p.WriteUInt32(w.Meta, 0, TransactionFailed); p.WriteUInt32(w.Meta, 8, marker);
             p.WriteUInt32(w.Meta, 12, stream.First); Seal(ref p, w.Meta);
-            if (!TrstWriteImage(ref p, marker, w.Meta) || !p.Flush()) return Fail(ref w, DOS.Error.DiskNotValidated);
+            if (!TrstWriteImage(ref p, marker, w.Meta)) return Fail(ref w, DOS.Error.DiskNotValidated);
+            w.Published = true;
+            if (!p.Flush()) return Fail(ref w, DOS.Error.DiskNotValidated);
         }
         // These owned final images are exactly what the durable journal encodes.
         // Apply them directly on a healthy commit; interrupted mounts still use

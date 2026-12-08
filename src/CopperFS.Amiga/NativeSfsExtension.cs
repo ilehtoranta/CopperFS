@@ -165,7 +165,14 @@ public static partial class NativeSfsExtension
     {
 #if COPPERSTART_SFS_STANDALONE
         var p = new NativeFileSystemPlatform(state);
-        return CompleteStandalone(state, ref work, MutateNative(state, ref p, ref work, ref request, CreateOperation, directory ? 1u : 0u));
+        var original = request;
+        var success = MutateNative(state, ref p, ref work, ref request, CreateOperation, directory ? 1u : 0u);
+        while (!success && work.Error == DOS.Error.DiskFull && PurgeRecycled(state))
+        {
+            request = original; NativeAmigaFileSystem.InitializeSmartWriteWork(state, out work);
+            success = MutateNative(state, ref p, ref work, ref request, CreateOperation, directory ? 1u : 0u);
+        }
+        return CompleteStandalone(state, ref work, success);
 #else
         return Invoke(state, CreateOperation, ref work, ref request, directory ? 1u : 0u, out _);
 #endif
@@ -250,6 +257,8 @@ public static partial class NativeSfsExtension
             ResizeOperation => AmigaSmartFileSystemWriteCore.TrstOperation.Resize,
             _ => argument == (uint)DosPacketAction.SetComment ? AmigaSmartFileSystemWriteCore.TrstOperation.SetComment :
                 argument == (uint)DosPacketAction.SetDate ? AmigaSmartFileSystemWriteCore.TrstOperation.SetDate :
+                argument == (uint)DosPacketAction.SetOwner ? AmigaSmartFileSystemWriteCore.TrstOperation.SetOwner :
+                argument == (uint)DosPacketAction.RenameDisk ? AmigaSmartFileSystemWriteCore.TrstOperation.Relabel :
                 AmigaSmartFileSystemWriteCore.TrstOperation.SetProtection
         };
         if (operation == ResizeOperation) request.Position = request.Length;
@@ -374,7 +383,15 @@ public static partial class NativeSfsExtension
     {
 #if COPPERSTART_SFS_STANDALONE
         var p = new NativeFileSystemPlatform(state);
+        var original = request;
         var success = WriteNative(state, ref p, ref work, ref request, out actual, append);
+        // A full volume reclaims recycled files, oldest first, as 1.279 does.
+        // A failed Write changes nothing, so it is retried from the start.
+        while (!success && work.Error == DOS.Error.DiskFull && PurgeRecycled(state))
+        {
+            request = original; NativeAmigaFileSystem.InitializeSmartWriteWork(state, out work);
+            success = WriteNative(state, ref p, ref work, ref request, out actual, append);
+        }
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartJournalCursorOffset, work.JournalCursor);
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartAllocationCursorOffset, work.AllocationCursor);
         return success;
@@ -391,12 +408,89 @@ public static partial class NativeSfsExtension
         return success;
 #endif
     }
+    // Permanently delete the oldest file in .recycled; false when there is none.
+    internal static bool PurgeRecycled(APTR state)
+    {
+#if !COPPERSTART_SFS_STANDALONE
+        return false;
+#else
+        var p = new NativeFileSystemPlatform(state);
+        var sfs2 = NativeSfs2Bridge.IsSfs2(state);
+        if (sfs2 ? !AmigaSmartFileSystemReadOnlyCore.RecyclingEnabled(ref p, NativeAmigaFileSystem.Metadata(state))
+            : !AmigaSmartFileSystemCore.RecyclingEnabled(ref p, NativeAmigaFileSystem.Metadata(state))) return false;
+        var fib = APTR.FromPointer(global::Amiga.Exec.AllocMem(FileInfoBlock.SizeInBytes,
+            global::Amiga.Exec.MemoryFlags.Public | global::Amiga.Exec.MemoryFlags.Clear));
+        if (fib.IsNull) return false;
+        const uint recycledNode = 2;
+        APTR.WriteUInt32(fib, 0, recycledNode);
+        uint oldest = 0, oldestDate = uint.MaxValue;
+        // Listing is newest first, so ties go to the later (older) entry.
+        for (var guard = 0u; guard < p.BlockCount; guard++)
+        {
+            var error = sfs2 ? NativeSfs2Bridge.Next(state, recycledNode, fib)
+                : AmigaSmartFileSystemCore.ExamineNext(ref p, recycledNode, fib, NativeAmigaFileSystem.Metadata(state), NativeAmigaFileSystem.Data(state));
+            if (error != DOS.Error.None) break;
+            var date = APTR.ReadUInt32(fib, FileInfoBlock.DateDaysOffset) * 86400 + APTR.ReadUInt32(fib, FileInfoBlock.DateMinuteOffset) * 60 +
+                APTR.ReadUInt32(fib, FileInfoBlock.DateTickOffset) / 50;
+            if (APTR.ReadUInt32(fib, 4) != 2 && date <= oldestDate) { oldest = APTR.ReadUInt32(fib, 0); oldestDate = date; }
+        }
+        global::Amiga.Exec.FreeMem(fib.Raw, FileInfoBlock.SizeInBytes);
+        if (oldest == 0) return false;
+        NativeAmigaFileSystem.InitializeSmartWriteWork(state, out var work);
+        return Remove(state, ref work, oldest);
+#endif
+    }
+
+    // Discard buffered changes that could not be committed: the accepted
+    // group, the redo overlay and queued home writes. Only for a volume whose
+    // device keeps failing and that is being handed over (Inhibit). False
+    // when this profile cannot reset its buffers in place.
+    internal static bool DropPendingWrites(APTR state)
+    {
+#if !COPPERSTART_SFS_STANDALONE || COPPERFS_SFS_POOL || COPPERFS_FFS_HANDLER
+        return false;
+#else
+        var p = new NativeFileSystemPlatform(state);
+        var group = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartRangeBufferOffset));
+        var reset = true;
+        if (group.IsNotNull)
+        {
+#if COPPERSTART_SFS2_TRST_GROUPED
+            if (NativeSfs2Bridge.IsSfs2(state))
+                reset = AmigaSmartFileSystem2WriteCore.InitializeTrstGroup(ref p, group, APTR.ReadUInt32(group, 8));
+            else
+#endif
+#if COPPERSTART_SFS_TRST_BUFFERED
+                reset = InitializeNativeTrstGroup(ref p, group, APTR.ReadUInt32(group, 8));
+#else
+                reset = true; // strict profiles keep no accepted group
+#endif
+        }
+        if (!reset) return false;
+        p.RedoOverlay = APTR.Null;
+        var queue = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartWriteCombinerOffset));
+        if (queue.IsNotNull) AmigaFileSystemWriteCombiner.Discard(ref p, queue);
+        APTR.WriteUInt32(state, NativeFileSystemStateCodec.SmartDeviceDirtyOffset, 0);
+#if !COPPERFS_FFS_HANDLER
+        APTR.WriteUInt32(state, NativeAmigaFileSystem.SmartRecoveryFailures, 0);
+#endif
+        return true;
+#endif
+    }
+
     public static bool Resize(APTR state, ref AmigaSmartFileSystemWriteCore.Work work, uint node, uint bytes)
     {
 #if COPPERSTART_SFS_STANDALONE
         var p = new NativeFileSystemPlatform(state);
         var request = new AmigaSmartFileSystemWriteCore.Request { Node = node, Length = bytes };
-        return CompleteStandalone(state, ref work, MutateNative(state, ref p, ref work, ref request, ResizeOperation, 0));
+        var success = MutateNative(state, ref p, ref work, ref request, ResizeOperation, 0);
+        while (!success && work.Error == DOS.Error.DiskFull && PurgeRecycled(state))
+        {
+            request = new AmigaSmartFileSystemWriteCore.Request { Node = node, Length = bytes };
+            NativeAmigaFileSystem.InitializeSmartWriteWork(state, out work);
+            success = MutateNative(state, ref p, ref work, ref request, ResizeOperation, 0);
+        }
+        return CompleteStandalone(state, ref work, success);
 #else
         var scratch = Scratch(state);
         APTR.WriteUInt32(scratch, Node, node);
@@ -452,12 +546,12 @@ public static partial class NativeSfsExtension
 #endif
     }
     public static uint ResolveInformation(APTR state, uint directory, APTR name, uint length,
-        out ulong size, out bool isDirectory, out uint parent, out DOS.Error error)
+        out ulong size, out bool isDirectory, out uint parent, out DOS.Error error, bool followLinks = false)
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
-        => ResolveFileInformation(state, directory, name, length, out size, out isDirectory, out parent, out _, out error);
+        => ResolveFileInformation(state, directory, name, length, out size, out isDirectory, out parent, out _, out error, followLinks);
 
     internal static uint ResolveFileInformation(APTR state, uint directory, APTR name, uint length,
-        out ulong size, out bool isDirectory, out uint parent, out uint firstExtent, out DOS.Error error)
+        out ulong size, out bool isDirectory, out uint parent, out uint firstExtent, out DOS.Error error, bool followLinks = false)
 #endif
     {
 #if COPPERFS_SFS_POOL && !COPPERFS_SFS_IN_PLACE
@@ -467,12 +561,17 @@ public static partial class NativeSfsExtension
         var p = new NativeFileSystemPlatform(state);
 #if COPPERSTART_NATIVE_SFS2
         if (NativeSfs2Bridge.IsSfs2(state))
-            return AmigaSmartFileSystemReadOnlyCore.ResolveInformation(ref p, directory, name, length,
-                NativeAmigaFileSystem.Metadata(state), out size, out isDirectory, out parent, out error);
+            return followLinks
+                ? AmigaSmartFileSystemReadOnlyCore.ResolveFollowable(ref p, directory, name, length,
+                    NativeAmigaFileSystem.Metadata(state), default, out size, out isDirectory, out parent, out _, out error)
+                : AmigaSmartFileSystemReadOnlyCore.ResolveInformation(ref p, directory, name, length,
+                    NativeAmigaFileSystem.Metadata(state), out size, out isDirectory, out parent, out error);
 #endif
         var node = AmigaSmartFileSystemCore.Resolve(ref p, directory, name, length,
             NativeAmigaFileSystem.Metadata(state), out error, out var record, out var at);
         size = parent = 0; isDirectory = false;
+        if (node != 0 && followLinks && (p.ReadUInt8(record, at + 24) & 64) != 0)
+        { error = DOS.Error.IsSoftLink; return 0; }
         if (node != 0)
         {
             isDirectory = (p.ReadUInt8(record, at + 24) & 128) != 0;
@@ -558,6 +657,16 @@ public static partial class NativeSfsExtension
         return error;
 #endif
     }
+#if COPPERSTART_SFS_STANDALONE
+    /// <summary>The node after cursor in ACTION_EXAMINE_ALL order (see the cores).</summary>
+    public static DOS.Error ExamineAllNext(APTR state, uint directory, ref uint cursor)
+    {
+        var p = new NativeFileSystemPlatform(state);
+        return NativeSfs2Bridge.IsSfs2(state)
+            ? AmigaSmartFileSystemReadOnlyCore.ExamineAllNext(ref p, directory, ref cursor, NativeAmigaFileSystem.Metadata(state))
+            : AmigaSmartFileSystemCore.ExamineAllNext(ref p, directory, ref cursor, NativeAmigaFileSystem.Metadata(state));
+    }
+#endif
     public static bool CountUsed(APTR state, out uint used)
         => InvokeSimple(state, CountUsedOperation, out used, out _);
     public static int Packet(APTR state, APTR packet, DosPacketAction action, out DOS.Error error)

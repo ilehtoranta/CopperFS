@@ -114,10 +114,13 @@ public sealed partial class OriginalHandlerCorrectnessTests
             media, true, guestEntry: "NotificationQualificationProbe::" + stem, storage: traceB);
         using var before = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "baseline", "result.json")));
         using var after = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "candidate", "result.json")));
+        // Notification on SFS media resolves through the SFS namespace since
+        // the 2026-11-30 audit (step 6); earlier baselines failed with 213.
+        Assert.Equal(uint.MaxValue, after.RootElement.GetProperty("Stage").GetUInt32());
+        Assert.Equal(0u, after.RootElement.GetProperty("IoErr").GetUInt32());
+        if (mediaProfile != "ffs") return;
         Assert.Equal(before.RootElement.GetProperty("Stage").GetUInt32(), after.RootElement.GetProperty("Stage").GetUInt32());
         Assert.Equal(before.RootElement.GetProperty("IoErr").GetUInt32(), after.RootElement.GetProperty("IoErr").GetUInt32());
-        Assert.Equal(mediaProfile == "ffs" ? uint.MaxValue : 0u, before.RootElement.GetProperty("Stage").GetUInt32());
-        Assert.Equal(mediaProfile == "ffs" ? 0u : (uint)Amiga.DOS.Error.DiskNotValidated, before.RootElement.GetProperty("IoErr").GetUInt32());
         Assert.Equal(traceA.Operations, traceB.Operations);
         Assert.Equal(Hash(a), Hash(b));
     }

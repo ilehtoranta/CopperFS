@@ -55,7 +55,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (state > 1 || (state == 1 ? p.RedoOverlay != active : p.RedoOverlay.IsNotNull))
             return Fail(ref w, DOS.Error.DiskNotValidated);
         var storage = p.ReadUInt32(group, 8);
-        if (operation < TrstOperation.Write || operation > TrstOperation.SetDate ||
+        if (operation < TrstOperation.Write || operation > TrstOperation.Relabel ||
             w.Meta.IsNull || !p.IsMapped(w.Meta, bytes) || w.Data.IsNull || !p.IsMapped(w.Data, bytes) ||
             w.Bitmap.IsNull || !p.IsMapped(w.Bitmap, bytes) || w.Journal.IsNull || !p.IsMapped(w.Journal, bytes) ||
             Overlap(group, storage, w.Meta, bytes) || Overlap(group, storage, w.Data, bytes) ||
@@ -144,7 +144,9 @@ public static partial class AmigaSmartFileSystem2WriteCore
         if (!GroupValid(ref p, group, out var active, out var span)) return Fail(ref w, DOS.Error.NoFreeStore);
         var state = p.ReadUInt32(group, 4);
         if (state == 0) return true;
-        if (state != 1 || p.RedoOverlay != active) return Fail(ref w, DOS.Error.DiskNotValidated);
+        // State 3: an earlier publication failed before its log was published;
+        // the accepted view is still attached and the commit is retried.
+        if (state is not (1 or 3) || p.RedoOverlay != active) return Fail(ref w, DOS.Error.DiskNotValidated);
         // Prepare roots from the accepted view before detaching it. No mutation
         // can enter during this single-owner commit.
         w.Error = DOS.Error.None;
@@ -175,7 +177,25 @@ public static partial class AmigaSmartFileSystem2WriteCore
             var staged = new RedoPlatform<T> { Inner = p, Buffer = APTR.FromPointer(active.Raw + 16),
                 Capacity = (span - 16) / (p.BlockBytes + 4), Count = count };
             if (Sfs2MetadataStore.IsStore(ref p, active)) staged.OwnedArena = active;
-            if (!CommitTrst(ref p, ref w, ref staged)) { Sfs2MountContext.Suspend(ref p, context); return false; }
+            w.Published = false;
+            if (!CommitTrst(ref p, ref w, ref staged))
+            {
+                // Before its log is published the accepted writes exist only in
+                // this view. Keep it attached and retry on the next flush or
+                // recovery, as classic SFS does; detaching it would drop writes
+                // DOS already acknowledged. A published log is rolled forward.
+                if (!w.Published)
+                {
+                    for (var i = 0u; i < count; i++)
+                    {
+                        var slot = staged.Slot(i); var target = p.ReadUInt32(slot);
+                        if ((target & 0x80000000) != 0) p.WriteUInt32(slot, 0, target & 0x7FFFFFFF);
+                    }
+                    SetTrstOverlay(ref p, active); p.WriteUInt32(group, 4, 3);
+                    return false;
+                }
+                Sfs2MountContext.Suspend(ref p, context); return false;
+            }
         }
         p.WriteUInt32(group, 4, 0); Sfs2MountContext.CommitState(ref p, context, 0); return true;
     }
@@ -184,7 +204,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         if (!GroupValid(ref p, group, out _, out _)) return Fail(ref w, DOS.Error.NoFreeStore);
-        if (p.ReadUInt32(group, 4) == 1) return FlushTrstGroup(ref p, ref w, group);
+        if (p.ReadUInt32(group, 4) is 1 or 3) return FlushTrstGroup(ref p, ref w, group);
         if (p.ReadUInt32(group, 4) == 0 && p.Sfs2Context.IsNotNull && Sfs2MountContext.Ready(ref p, p.Sfs2Context)) return true;
         SetTrstOverlay(ref p, APTR.Null);
         var context = p.Sfs2Context;

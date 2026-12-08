@@ -99,11 +99,13 @@ internal static class NativeSfsTrim
         p.Clear(APTR.FromPointer(record.Raw + 12), 20);
         if (!NativeAmigaFileSystem.CanQueryDiscard(state))
         { error = DOS.Error.ActionNotKnown; return 0; }
-#if COPPERFS_SFS_GROUPED
-        // Manual reclamation must use durable allocation state. Query-only
-        // packets do not reclaim blocks and need no transaction boundary.
+#if !COPPERSTART_FFS_ONLY
+        // Manual reclamation must use durable allocation state: every buffered
+        // profile (grouped or not, SFS or SFS2) commits accepted writes first.
+        // A pending group frees blocks that the durable state still references.
+        // Query-only packets do not reclaim blocks and need no boundary.
         if (!ffs && APTR.ReadUInt32(record, NativeSfsTrimPacketFieldCodec.FlagsOffset) != AmigaSmartFileSystemTrimPacket.QueryOnly &&
-            NativeSfsExtension.TrstGroupPending(state))
+            NativeAmigaFileSystem.HasBufferedWrites(state))
         {
             NativeAmigaFileSystem.InitializeSmartWriteWork(state, out var pending);
             if (!NativeSfsExtension.Flush(state, ref pending))

@@ -46,7 +46,7 @@ public static partial class AmigaSmartFileSystem2WriteCore
         where T : struct, IAmigaWritableFileSystemPlatform
     {
         var leaf = w.ExtentRoot;
-        for (var depth = 0u; depth < p.BlockCount; depth++)
+        for (var depth = 0u; depth < AmigaChainGuard.MaxTreeDepth; depth++)
         {
             var view = Sfs2Layout.View(ref p, leaf, TreeId, w.Meta);
             if (view.IsNull) return Fail(ref w, DOS.Error.DiskNotValidated);

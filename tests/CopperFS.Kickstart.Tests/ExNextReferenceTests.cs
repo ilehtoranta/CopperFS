@@ -46,8 +46,15 @@ public static class ExNextProbe
     public static int CopperKeys() => Run(false, 1);
     public static int RomDeleteAll() => Run(true, 2);
     public static int CopperDeleteAll() => Run(false, 2);
+    // SFS arms: the loaded HANDLER is the original 1.279 or the candidate.
+    public static int SfsCreate() => Run(false, 0, 2);
+    public static int SfsKeys() => Run(false, 1, 2);
+    public static int SfsDeleteAll() => Run(false, 2, 2);
+    public static int Sfs2Create() => Run(false, 0, 3);
+    public static int Sfs2Keys() => Run(false, 1, 3);
+    public static int Sfs2DeleteAll() => Run(false, 2, 3);
 
-    private static int Run(bool rom, int phase)
+    private static int Run(bool rom, int phase, uint kind = 1)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -60,7 +67,7 @@ public static class ExNextProbe
         if (control.IsNull || path.IsNull || fib.IsNull || probe.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         // "SEQ0:E/" followed by the listed name.

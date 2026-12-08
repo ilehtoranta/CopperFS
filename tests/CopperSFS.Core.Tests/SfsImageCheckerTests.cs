@@ -110,16 +110,10 @@ public sealed class SfsImageCheckerTests
         try
         {
             File.WriteAllBytes(path, image);
-            var start = new ProcessStartInfo("dotnet")
-            {
-                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
-            };
-            start.ArgumentList.Add(typeof(SfsImageChecker).Assembly.Location);
-            start.ArgumentList.Add(path);
-            using var process = Process.Start(start)!;
-            var stdout = process.StandardOutput.ReadToEnd(); var stderr = process.StandardError.ReadToEnd();
-            Assert.True(process.WaitForExit(10000));
-            Assert.Equal(dirty ? 1 : 0, process.ExitCode);
+            using var output = new StringWriter(); using var error = new StringWriter();
+            var exit = CheckCommand.Run([path], output, error);
+            var stdout = output.ToString(); var stderr = error.ToString();
+            Assert.Equal(dirty ? 1 : 0, exit);
             if (dirty) { Assert.Contains("TROK", stderr); Assert.Empty(stdout); }
             else
             {

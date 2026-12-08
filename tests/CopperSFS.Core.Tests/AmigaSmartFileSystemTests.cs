@@ -50,12 +50,10 @@ public sealed partial class AmigaSmartFileSystemTests
         public bool Protected;
         public AmigaFileSystemDiscardLimits DiscardLimits = new() { MaximumBlocks = 16, Granularity = 1 };
         public readonly List<(uint Block, uint Count)> DiscardRequests = [];
-        public Action? BeforeDiscard;
         public bool QueryDiscard(APTR control, out AmigaFileSystemDiscardLimits limits)
         { DiscardQueries++; limits = DiscardLimits; return DiscardSupported; }
         public bool DiscardBlocks(APTR control, uint block, uint count)
         {
-            BeforeDiscard?.Invoke();
             Assert.True(block >= ReservedBlocks && count != 0 && count <= BlockCount - 1 - block);
             Assert.Equal(0u, AmigaFileSystemWriteCombiner.Count(ref this, WriteQueue));
             Assert.Equal(0u, AmigaSmartFileSystemWriteBuffer.Count(ref this, WriteBack));

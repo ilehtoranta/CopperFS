@@ -37,6 +37,9 @@ public static class DateStampProbe
 {
     public static int Rom() => Run(true);
     public static int Copper() => Run(false);
+    // SFS arms: the loaded HANDLER is SmartFilesystem 1.279 or the candidate.
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2() => Run(false, 3);
 
     // Days, minutes and ticks of `name` into stamp[0..2]; false when absent.
     private static bool Stamp(CString name, APTR fib, APTR stamp)
@@ -69,7 +72,7 @@ public static class DateStampProbe
         return NotOlder(after, now) ? 2u : 1u;
     }
 
-    private static int Run(bool rom)
+    private static int Run(bool rom, uint kind = 1)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -81,7 +84,7 @@ public static class DateStampProbe
         if (control.IsNull || fib.IsNull || s.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
         // Slots: file, file-before, drawer, drawer-before, root, root-before, now, scratch.
@@ -97,6 +100,8 @@ public static class DateStampProbe
             Stamp("SEQ0:D", fib, drawerBefore); Stamp("SEQ0:", fib, volumeBefore);
             DOS.Delay(60);
             DOS.DateStamp(now);
+            // SFS stores whole seconds: compare against the start of this second.
+            APTR.WriteUInt32(now, 8, APTR.ReadUInt32(now, 8) / 50 * 50);
             if (step == 0) { var h = DOS.Open("SEQ0:D/F", DOS.FileMode.NewFile); if (h.HasValue) DOS.Close(h.Value); }
             else if (step == 1) { var h = DOS.Open("SEQ0:D/F", DOS.FileMode.OldFile); if (h.HasValue) { DOS.Write(h.Value, s, 100); DOS.Close(h.Value); } }
             else if (step == 2) DOS.Rename("SEQ0:D/F", "SEQ0:D/G");

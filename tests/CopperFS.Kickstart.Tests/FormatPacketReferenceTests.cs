@@ -50,8 +50,18 @@ public static class FormatPacketProbe
     public static int Copper() => Run(false, false);
     public static int RomUse() => Run(true, true);
     public static int CopperUse() => Run(false, true);
+    // SFS arms: format the mounted volume as its own type, use it afterwards,
+    // and (Blank) start on an all-zero partition, then format it.
+    public static int Sfs() => Run(false, false, 2);
+    public static int SfsUse() => Run(false, true, 2);
+    public static int SfsBlank() => Blank(2);
+    public static int Sfs2() => Run(false, false, 3);
+    public static int Sfs2Use() => Run(false, true, 3);
+    public static int Sfs2Blank() => Blank(3);
 
-    private static int Run(bool rom, bool use)
+    private static uint TypeFor(uint kind) => kind == 2 ? 0x53465300u : kind == 3 ? 0x53465302u : 0x444F5305u;
+
+    private static int Blank(uint kind)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -63,10 +73,52 @@ public static class FormatPacketProbe
         if (control.IsNull || name.IsNull || info.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, classicSfsReservedBlocks: 1);
+        if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
+        var d = APTR.FromPointer(control.Raw + 512);
+        void Put(int index, uint value) => APTR.WriteUInt32(d, index * 4, value);
+        var port = DOS.DeviceProc("SEQ0:");
+        Put(0, port.IsNull ? 0u : 1u);
+        if (port.IsNull) return Finish(control);
+        { var l = DOS.Lock("SEQ0:", DOS.LockMode.Shared); Put(1, l.HasValue ? 1u : 0u); Put(2, unchecked((uint)DOS.IoErr())); if (l.HasValue) DOS.UnLock(l.Value); }
+        { var r = DOS.DoPkt(port, (int)DosPacketAction.DiskInfo, unchecked((int)(info.Raw >> 2)), 0, 0, 0, 0);
+          Put(3, unchecked((uint)r)); if (r != 0) { Put(4, APTR.ReadUInt32(info, 8)); Put(5, APTR.ReadUInt32(info, 24)); } else Put(4, unchecked((uint)DOS.IoErr())); }
+        var text = APTR.FromPointer(CString.ToUInt32(CString.FromLiteral("Fresh")));
+        APTR.WriteUInt8(name, 0, 5);
+        for (var i = 0; i < 5; i++) APTR.WriteUInt8(name, 1 + i, APTR.ReadUInt8(text, i));
+        Put(6, unchecked((uint)DOS.Inhibit("SEQ0:", 1)));
+        Put(7, unchecked((uint)DOS.DoPkt(port, (int)DosPacketAction.Format, unchecked((int)(name.Raw >> 2)), unchecked((int)TypeFor(kind)), 0, 0, 0)));
+        Put(8, unchecked((uint)DOS.IoErr()));
+        Put(9, unchecked((uint)DOS.Inhibit("SEQ0:", 0)));
+        var volume = DOS.Lock("Fresh:", DOS.LockMode.Shared);
+        Put(10, volume.HasValue ? 1u : 0u);
+        if (volume.HasValue)
+        {
+            if (DOS.Info(volume.Value, info) != 0) { Put(11, APTR.ReadUInt32(info, 8)); Put(12, APTR.ReadUInt32(info, 24)); }
+            DOS.UnLock(volume.Value);
+        }
+        var file = DOS.Open("SEQ0:New", DOS.FileMode.NewFile);
+        Put(13, file.HasValue ? 1u : 0u);
+        if (file.HasValue) { Put(14, unchecked((uint)DOS.Write(file.Value, info, 100))); DOS.Close(file.Value); }
+        return Finish(control);
+    }
+
+    private static int Run(bool rom, bool use, uint kind = 1)
+    {
+        var library = Exec.OpenLibrary("dos.library", 37);
+        if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
+        DOS.DOSLibraryBase = library.Value;
+        APTR.WriteUInt32(Exec.FindTask(CString.FromPointer(0)), 184, uint.MaxValue);
+        var control = APTR.FromPointer(Exec.AllocMem(1024, Exec.MemoryFlags.Public | Exec.MemoryFlags.Clear));
+        var name = APTR.FromPointer(Exec.AllocMem(16, Exec.MemoryFlags.Public | Exec.MemoryFlags.Clear));
+        var info = APTR.FromPointer(Exec.AllocMem(260, Exec.MemoryFlags.Public | Exec.MemoryFlags.Clear));
+        if (control.IsNull || name.IsNull || info.IsNull) { CorrectnessProbe.Report(250); return 11; }
+        CorrectnessProbe.Report(200);
+        for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         // The reused image is DOS\5 now.
-        if (use) APTR.WriteUInt32(APTR.FromPointer(control.Raw + 128), DosLayout.DosEnvec.DosType, 0x444F5305);
+        if (use && kind == 1) APTR.WriteUInt32(APTR.FromPointer(control.Raw + 128), DosLayout.DosEnvec.DosType, 0x444F5305);
         var d = APTR.FromPointer(control.Raw + 512);
         void Put(int index, uint value) => APTR.WriteUInt32(d, index * 4, value);
         if (use)
@@ -85,7 +137,7 @@ public static class FormatPacketProbe
         APTR.WriteUInt8(name, 0, 5);
         for (var i = 0; i < 5; i++) APTR.WriteUInt8(name, 1 + i, APTR.ReadUInt8(text, i));
         var port = DOS.DeviceProc("SEQ0:");
-        int Format() => DOS.DoPkt(port, (int)DosPacketAction.Format, unchecked((int)(name.Raw >> 2)), 0x444F5305, 0, 0, 0);
+        int Format() => DOS.DoPkt(port, (int)DosPacketAction.Format, unchecked((int)(name.Raw >> 2)), unchecked((int)TypeFor(kind)), 0, 0, 0);
         // Not inhibited.
         Put(0, unchecked((uint)Format())); Put(1, unchecked((uint)DOS.IoErr()));
         // Inhibited while a lock is held.

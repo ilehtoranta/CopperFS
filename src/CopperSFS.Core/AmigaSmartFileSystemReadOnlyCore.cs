@@ -452,10 +452,22 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         return node;
     }
 
+    /// <summary>As ResolveInformation, but a final soft link fails with ERROR_IS_SOFT_LINK,
+    /// as Lock and Open of a link do. dos.library then reads it with ACTION_READ_LINK.</summary>
+    public static uint ResolveFollowable<T>(ref T p, uint directory, APTR name, uint length, APTR metadata,
+        LookupRoot lookup, out ulong size, out bool isDirectory, out uint parent, out uint firstExtent, out DOS.Error error)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        var node = ResolveRecord(ref p, directory, name, length, metadata, true, lookup, out var info, out error);
+        size = info.Size; isDirectory = info.Directory; parent = info.Parent; firstExtent = info.FirstExtent;
+        if (node != 0 && info.SoftLink) { error = DOS.Error.IsSoftLink; return 0; }
+        return node;
+    }
+
     private struct ObjectInformation
     {
         public ulong Size;
-        public bool Directory;
+        public bool Directory, SoftLink;
         public uint Parent, FirstExtent;
     }
 
@@ -465,7 +477,7 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         info = default;
         var flags = p.ReadUInt8(record, at + 24 + v.Extra);
         if (!ObjectSize(ref p, v, record, at, flags, out var size)) return false;
-        info.Size = size; info.Directory = (flags & 128) != 0; info.Parent = p.ReadUInt32(record, 12);
+        info.Size = size; info.Directory = (flags & 128) != 0; info.SoftLink = (flags & 64) != 0; info.Parent = p.ReadUInt32(record, 12);
         if ((flags & (128 | 64)) == 0) info.FirstExtent = p.ReadUInt32(record, at + 12);
         return true;
     }
@@ -505,7 +517,8 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
                 if ((flags & 128) == 0)
                 {
                     if (!ObjectSize(ref p, v, record, at, flags, out _)) goto corrupt;
-                    error = DOS.Error.ObjectWrongType; return 0;
+                    // dos.library follows a soft link through ACTION_READ_LINK.
+                    error = (flags & 64) != 0 ? DOS.Error.IsSoftLink : DOS.Error.ObjectWrongType; return 0;
                 }
                 if (p.ReadUInt8(name, (int)start) == '/')
                 {
@@ -515,9 +528,11 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
                 next = p.ReadUInt32(record, at + 16);
             }
             var end = start; while (end < length && p.ReadUInt8(name, (int)end) != '/') end++;
-            if (end - start > 107) { error = DOS.Error.InvalidComponentName; return 0; }
+            // Longer components match their first 107 characters, as stored by 1.279.
+            var compare = end - start > AmigaSmartFileSystemCore.MaxNameLength ? AmigaSmartFileSystemCore.MaxNameLength : end - start;
             var matched = 0u; uint previous = 0;
-            for (var visited = 0u; next != 0 && visited < p.BlockCount; visited++)
+            var cycle1 = new AmigaChainGuard();
+            for (var visited = 0u; next != 0 && visited < p.BlockCount && !cycle1.Repeats(next); visited++)
             {
                 var metadata = HeaderView(ref p, next, Objects, scratch, v.Format);
                 if (metadata.IsNull || p.ReadUInt32(metadata, 12) != directory ||
@@ -528,7 +543,7 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
                 for (var pos = 24; pos + nameOffset + 2 <= bytes && p.ReadUInt8(metadata, pos + nameOffset) != 0;)
                 {
                     var storedName = pos + nameOffset;
-                    if (!MatchRecord(ref p, name, (int)start, end - start, metadata, pos, storedName, stringsEnd,
+                    if (!MatchRecord(ref p, name, (int)start, compare, metadata, pos, storedName, stringsEnd,
                         v.CaseSensitive, out var equal, out var following)) goto corrupt;
                     if (equal)
                     {
@@ -780,9 +795,18 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
     /// <summary>Initialize cursor to the directory node. Hidden entries are skipped. ReadEntry strings use metadata.</summary>
     public static DOS.Error ExamineNext<T>(ref T p, uint directory, ref uint cursor, APTR metadata, out ReadEntry entry)
         where T : struct, IAmigaFileSystemPlatform
-        => ExamineNextCore(ref p, directory, ref cursor, metadata, false, out entry);
+    {
+        uint container = 0, offset = 0, next = 0;
+        return ExamineNextCore(ref p, directory, ref cursor, ref container, ref offset, ref next, metadata, false, out entry);
+    }
 
-    private static DOS.Error ExamineNextCore<T>(ref T p, uint directory, ref uint cursor, APTR metadata, bool borrow, out ReadEntry entry)
+    // Entries are listed last-first within each container and containers in
+    // chain order, as SmartFilesystem 1.279 does. The resume point records
+    // where the previous entry was found, so a scan continues after that entry
+    // is deleted or moved; without one it lists from the start, where every
+    // remaining entry still follows the vanished one.
+    private static DOS.Error ExamineNextCore<T>(ref T p, uint directory, ref uint cursor, ref uint hintContainer,
+        ref uint hintOffset, ref uint hintNext, APTR metadata, bool borrow, out ReadEntry entry)
         where T : struct, IAmigaFileSystemPlatform
     {
         entry = default;
@@ -790,47 +814,107 @@ public static partial class AmigaSmartFileSystemReadOnlyCore
         if (!Object(ref p, v, directory, metadata, borrow, out var parentImage, out var at) ||
             !DescribeAt(ref p, v, directory, parentImage, at, out var parent)) return DOS.Error.InvalidLock;
         if (!parent.Directory) return DOS.Error.ObjectWrongType;
-        var block = p.ReadUInt32(parentImage, at + 16); uint previous = 0;
+        var first = p.ReadUInt32(parentImage, at + 16);
         var seen = cursor == directory;
-        for (var visited = 0u; block != 0 && visited < p.BlockCount; visited++)
+        if (seen) hintContainer = 0;
+        for (var pass = 0; pass < 2; pass++)
         {
-            var image = metadata;
-            if (borrow) image = HeaderView(ref p, block, Objects, metadata, v.Format);
-            else if (!Header(ref p, block, Objects, metadata, v.Format)) return DOS.Error.DiskNotValidated;
-            if (image.IsNull || p.ReadUInt32(image, 12) != directory || p.ReadUInt32(image, 20) != previous) return DOS.Error.DiskNotValidated;
-            for (var pos = 24; pos + 27 + v.Extra <= p.BlockBytes && p.ReadUInt8(image, pos + 25 + v.Extra) != 0;)
+            var block = first; uint previous = 0;
+            var cycle2 = new AmigaChainGuard();
+            for (var visited = 0u; block != 0 && visited < p.BlockCount && !cycle2.Repeats(block); visited++)
             {
-                if (!Strings(ref p, v, image, pos, out var following, out _, out _)) return DOS.Error.DiskNotValidated;
-                var node = p.ReadUInt32(image, pos + 4); var flags = p.ReadUInt8(image, pos + 24 + v.Extra);
-                if (seen && (flags & 1) == 0)
+                var image = metadata;
+                if (borrow) image = HeaderView(ref p, block, Objects, metadata, v.Format);
+                else if (!Header(ref p, block, Objects, metadata, v.Format)) return DOS.Error.DiskNotValidated;
+                if (image.IsNull || p.ReadUInt32(image, 12) != directory || p.ReadUInt32(image, 20) != previous) return DOS.Error.DiskNotValidated;
+                var following = p.ReadUInt32(image, 16);
+                if (!seen && hintContainer != 0 && block == hintNext) seen = true;
+                var resume = !seen && hintContainer != 0 && block == hintContainer;
+                uint candidate = 0; var candidateAt = 0; var foundWanted = false;
+                for (var pos = 24; pos + 27 + v.Extra <= p.BlockBytes && p.ReadUInt8(image, pos + 25 + v.Extra) != 0;)
                 {
-                    if (!Object(ref p, v, node, metadata, borrow, out var record, out var recordAt) ||
-                        !DescribeAt(ref p, v, node, record, recordAt, out entry) || entry.Parent != directory) return DOS.Error.DiskNotValidated;
-                    cursor = node; return DOS.Error.None;
+                    if (!Strings(ref p, v, image, pos, out var end, out _, out _)) return DOS.Error.DiskNotValidated;
+                    var node = p.ReadUInt32(image, pos + 4);
+                    if (node == cursor) { foundWanted = true; break; }
+                    if (resume && pos >= hintOffset) break;
+                    if ((p.ReadUInt8(image, pos + 24 + v.Extra) & 1) == 0) { candidate = node; candidateAt = pos; }
+                    pos = end;
                 }
-                if (node == cursor) seen = true;
-                pos = following;
+                if ((seen || foundWanted || resume) && candidate != 0)
+                {
+                    if (!Object(ref p, v, candidate, metadata, borrow, out var record, out var recordAt) ||
+                        !DescribeAt(ref p, v, candidate, record, recordAt, out entry) || entry.Parent != directory) return DOS.Error.DiskNotValidated;
+                    cursor = candidate; hintContainer = block; hintOffset = (uint)candidateAt; hintNext = following;
+                    return DOS.Error.None;
+                }
+                if (foundWanted || resume) seen = true;
+                previous = block; block = following;
             }
-            previous = block; block = p.ReadUInt32(image, 16);
+            if (block != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            seen = true; hintContainer = 0;
         }
-        return block == 0 && seen ? DOS.Error.NoMoreEntries : DOS.Error.DiskNotValidated;
+        return DOS.Error.DiskNotValidated;
+    }
+    /// <summary>ACTION_EXAMINE_ALL order (see AmigaSmartFileSystemCore.ExamineAllNext):
+    /// records first-to-last within each container, containers in chain order.</summary>
+    public static DOS.Error ExamineAllNext<T>(ref T p, uint directory, ref uint cursor, APTR metadata)
+        where T : struct, IAmigaFileSystemPlatform
+    {
+        if (!Open(ref p, metadata, out var v)) return DOS.Error.DiskNotValidated;
+        if (!Object(ref p, v, directory, metadata, false, out var parentImage, out var at) ||
+            !DescribeAt(ref p, v, directory, parentImage, at, out var parent)) return DOS.Error.InvalidLock;
+        if (!parent.Directory) return DOS.Error.ObjectWrongType;
+        var first = p.ReadUInt32(parentImage, at + 16);
+        var seen = cursor == directory;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var block = first; uint previous = 0;
+            var chain = new AmigaChainGuard();
+            for (var visited = 0u; block != 0 && visited < p.BlockCount && !chain.Repeats(block); visited++)
+            {
+                if (!Header(ref p, block, Objects, metadata, v.Format)) return DOS.Error.DiskNotValidated;
+                if (p.ReadUInt32(metadata, 12) != directory || p.ReadUInt32(metadata, 20) != previous) return DOS.Error.DiskNotValidated;
+                for (var pos = 24; pos + 27 + v.Extra <= p.BlockBytes && p.ReadUInt8(metadata, pos + 25 + v.Extra) != 0;)
+                {
+                    if (!Strings(ref p, v, metadata, pos, out var end, out _, out _)) return DOS.Error.DiskNotValidated;
+                    var node = p.ReadUInt32(metadata, pos + 4);
+                    if (node == cursor) seen = true;
+                    else if (seen && (p.ReadUInt8(metadata, pos + 24 + v.Extra) & 1) == 0) { cursor = node; return DOS.Error.None; }
+                    pos = end;
+                }
+                previous = block; block = p.ReadUInt32(metadata, 16);
+            }
+            if (block != 0) return DOS.Error.DiskNotValidated;
+            if (seen) return DOS.Error.NoMoreEntries;
+            seen = true;
+        }
+        return DOS.Error.DiskNotValidated;
     }
 
     public static bool CountUsed<T>(ref T p, APTR metadata, out uint used)
         where T : struct, IAmigaFileSystemPlatform
     {
         used = 0;
+        var recycling = RecyclingEnabled(ref p, metadata);
         if (!Open(ref p, metadata, out var volume)) return false;
-        uint free;
+        uint free, recycled;
         if (p.Sfs2Context.IsNotNull)
         {
             var root = HeaderView(ref p, volume.Root, Objects, metadata, volume.Format);
             if (root.IsNull) return false;
-            free = p.ReadUInt32(root, (int)p.BlockBytes - 28);
+            free = p.ReadUInt32(root, (int)p.BlockBytes - 28); recycled = p.ReadUInt32(root, (int)p.BlockBytes - 36);
         }
-        else free = p.ReadUInt32(metadata, (int)p.BlockBytes - 28);
+        else { free = p.ReadUInt32(metadata, (int)p.BlockBytes - 28); recycled = p.ReadUInt32(metadata, (int)p.BlockBytes - 36); }
         var available = p.BlockCount - p.ReservedBlocks - 1;
         if (free > available) return false;
-        used = available - free; return true;
+        used = available - free;
+        // SmartFilesystem 1.279 reports space held by .recycled as free.
+        if (recycling) used = recycled < used ? used - recycled : 0;
+        return true;
     }
+
+    /// <summary>True when the volume keeps deleted files in .recycled. Uses metadata as scratch.</summary>
+    public static bool RecyclingEnabled<T>(ref T p, APTR metadata) where T : struct, IAmigaFileSystemPlatform
+        => Root(ref p, metadata, out _) && (p.ReadUInt8(metadata, 20) & 64) != 0;
 }

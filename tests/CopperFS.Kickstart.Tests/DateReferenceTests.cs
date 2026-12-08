@@ -34,6 +34,11 @@ public static class DateProbe
 {
     public static int Rom() => Run(true);
     public static int Copper() => Run(false);
+    // SFS arms: Setup makes Data/Payload on SFS media.
+    public static int SfsSetup() => Run(false, 2, true);
+    public static int Sfs() => Run(false, 2);
+    public static int Sfs2Setup() => Run(false, 3, true);
+    public static int Sfs2() => Run(false, 3);
 
     private static void Put(APTR d, int index, uint value) => APTR.WriteUInt32(d, index * 4, value);
 
@@ -56,7 +61,7 @@ public static class DateProbe
         DOS.UnLock(locked.Value);
     }
 
-    private static int Run(bool rom)
+    private static int Run(bool rom, uint kind = 1, bool setupOnly = false)
     {
         var library = Exec.OpenLibrary("dos.library", 37);
         if (!library.HasValue) { CorrectnessProbe.Report(250); return 10; }
@@ -71,9 +76,21 @@ public static class DateProbe
         if (control.IsNull || name.IsNull || fib.IsNull || chip.IsNull || fast.IsNull) { CorrectnessProbe.Report(250); return 11; }
         CorrectnessProbe.Report(200);
         for (var shift = 24; shift >= 0; shift -= 8) CorrectnessProbe.Report((int)(control.Raw >> shift));
-        var setup = CorrectnessProbe.Mount(control, 1, romFileSystem: rom);
+        var setup = CorrectnessProbe.Mount(control, kind, romFileSystem: rom, classicSfsReservedBlocks: 1);
         if (setup != 0) return CorrectnessProbe.Failed(control, (uint)setup);
         var d = APTR.FromPointer(control.Raw + 512);
+        if (setupOnly)
+        {
+            var data = DOS.CreateDir("SEQ0:Data"); if (data.HasValue) DOS.UnLock(data.Value);
+            var payload = DOS.Open("SEQ0:Data/Payload", DOS.FileMode.NewFile);
+            if (payload.HasValue) { DOS.Write(payload.Value, control, 100); DOS.Close(payload.Value); }
+            for (var attempt = 0; attempt < 50; attempt++)
+            {
+                if (DOS.Inhibit("SEQ0:", 1) != 0) { CorrectnessProbe.Report(210); return 0; }
+                DOS.Delay(10);
+            }
+            return CorrectnessProbe.Failed(control, 90);
+        }
         // BSTR "Data/Payload" relative to the root (lock 0).
         var text = APTR.FromPointer(CString.ToUInt32(CString.FromLiteral("Data/Payload")));
         APTR.WriteUInt8(name, 0, 12);

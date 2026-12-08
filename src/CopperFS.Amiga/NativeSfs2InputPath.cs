@@ -98,11 +98,11 @@ public static partial class NativeAmigaFileSystem
         var name = APTR.FromPointer(bstr.Raw + 1);
         var entry = APTR.FromPointer(APTR.ReadUInt32(state, SmartEnumerationCacheOffset));
         if (entry.IsNull)
-            return NativeSfsExtension.ResolveInformation(state, directory, name, length, out size, out isDirectory, out _, out error);
+            return NativeSfsExtension.ResolveInformation(state, directory, name, length, out size, out isDirectory, out _, out error, followLinks: true);
         if (!StableSfs2Lookup(ref p, state))
         {
             ClearSfs2Lookup(entry);
-            return NativeSfsExtension.ResolveInformation(state, directory, name, length, out size, out isDirectory, out _, out error);
+            return NativeSfsExtension.ResolveInformation(state, directory, name, length, out size, out isDirectory, out _, out error, followLinks: true);
         }
 
         var node = APTR.ReadUInt32(entry, Sfs2InputPath.Node);
@@ -149,7 +149,7 @@ public static partial class NativeAmigaFileSystem
         if (root != 0 && APTR.ReadUInt32(entry, Sfs2InputPath.RootGeneration) == generation)
             lookup = new AmigaSmartFileSystemReadOnlyCore.LookupRoot(root, APTR.ReadUInt32(entry, Sfs2InputPath.NodeTree),
                 APTR.ReadUInt32(entry, Sfs2InputPath.FirstChild), APTR.ReadUInt32(entry, Sfs2InputPath.CaseSensitive) != 0);
-        var node = AmigaSmartFileSystemReadOnlyCore.ResolveInformation(ref p, directory, name, length, Metadata(state), lookup,
+        var node = AmigaSmartFileSystemReadOnlyCore.ResolveFollowable(ref p, directory, name, length, Metadata(state), lookup,
             out size, out isDirectory, out _, out var firstExtent, out error);
         if (node != 0 && !isDirectory)
         {

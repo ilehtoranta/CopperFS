@@ -26,7 +26,20 @@ internal static class NativeSfs2Bridge
         return true;
     }
 
-    private static AmigaSmartFileSystem2WriteCore.Work Work(APTR state) => new()
+    private static AmigaSmartFileSystem2WriteCore.Work Work(APTR state)
+    {
+        var work = BaseWork(state);
+#if COPPERSTART_SFS_STANDALONE
+        // SmartFilesystem 1.279 dates new objects and the directories it changes.
+        var now = APTR.FromPointer(state.Raw + NativeAmigaFileSystem.SmartNowOffset);
+        global::Amiga.DOS.DateStamp(now);
+        work.StampTime = true;
+        work.Now = APTR.ReadUInt32(now, 0) * 86400 + APTR.ReadUInt32(now, 4) * 60 + APTR.ReadUInt32(now, 8) / 50;
+#endif
+        return work;
+    }
+
+    private static AmigaSmartFileSystem2WriteCore.Work BaseWork(APTR state) => new()
     {
         Meta = NativeAmigaFileSystem.Metadata(state), Data = NativeAmigaFileSystem.Data(state),
         Bitmap = NativeAmigaFileSystem.Bitmap(state),
@@ -234,6 +247,8 @@ internal static class NativeSfs2Bridge
             AmigaSmartFileSystem2WriteCore.TrstOperation.Resize => AmigaSmartFileSystem2WriteCore.Resize(ref p, ref work, request.Node, request.Position),
             AmigaSmartFileSystem2WriteCore.TrstOperation.SetComment => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetComment),
             AmigaSmartFileSystem2WriteCore.TrstOperation.SetDate => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetDate),
+            AmigaSmartFileSystem2WriteCore.TrstOperation.SetOwner => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetOwner),
+            AmigaSmartFileSystem2WriteCore.TrstOperation.Relabel => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.RenameDisk),
             _ => AmigaSmartFileSystem2WriteCore.SetMetadata(ref p, ref work, ref request, DosPacketAction.SetProtection)
         };
 #endif
@@ -249,7 +264,8 @@ internal static class NativeSfs2Bridge
         ref AmigaSmartFileSystemWriteCore.Request request, uint operation, uint argument)
     {
         var r = new AmigaSmartFileSystem2WriteCore.Request { Node = request.Node, Directory = request.Directory,
-            Position = operation == 8 ? request.Length : request.Position, Name = request.Name, Buffer = request.Buffer, Length = request.Length };
+            Position = operation == 8 ? request.Length : request.Position, Name = request.Name, Buffer = request.Buffer, Length = request.Length,
+            LinkTarget = request.LinkTarget, LinkLength = request.LinkLength };
         var kind = operation switch
         {
             2 => argument != 0 ? AmigaSmartFileSystem2WriteCore.TrstOperation.CreateDirectory : AmigaSmartFileSystem2WriteCore.TrstOperation.CreateFile,
@@ -258,7 +274,9 @@ internal static class NativeSfs2Bridge
             5 => AmigaSmartFileSystem2WriteCore.TrstOperation.Rename,
             8 => AmigaSmartFileSystem2WriteCore.TrstOperation.Resize,
             _ => argument == (uint)DosPacketAction.SetComment ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetComment :
-                argument == (uint)DosPacketAction.SetDate ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetDate : AmigaSmartFileSystem2WriteCore.TrstOperation.SetProtection
+                argument == (uint)DosPacketAction.SetDate ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetDate :
+                argument == (uint)DosPacketAction.SetOwner ? AmigaSmartFileSystem2WriteCore.TrstOperation.SetOwner :
+                argument == (uint)DosPacketAction.RenameDisk ? AmigaSmartFileSystem2WriteCore.TrstOperation.Relabel : AmigaSmartFileSystem2WriteCore.TrstOperation.SetProtection
         };
         var ok = Mutate(state, ref r, kind, out _, out work.Error);
         request.Node = r.Node; work.JournalCursor = APTR.ReadUInt32(state, NativeFileSystemStateCodec.SmartJournalCursorOffset);
