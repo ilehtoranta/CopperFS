@@ -2762,10 +2762,14 @@ public static partial class NativeAmigaFileSystem
         var request = new AmigaSmartFileSystemWriteCore.Request { Node = found, Position = value };
         if (action != DosPacketAction.SetProtection && action != DosPacketAction.SetOwner)
         {
-            // ACTION_SET_DATE's dp_Arg4 is a CPTR to the DateStamp (a BPTR
-            // guess wrote other RAM as the date when the stamp was in low chip
-            // memory); ACTION_SET_COMMENT's is a BSTR.
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION && !COPPERSTART_SFS_STANDALONE
+            // CopperStart's SetPathDate sends dp_Arg4 as a BPTR, just like
+            // the comment BSTR. A low address can be mapped in both forms.
+            request.Buffer = APTR.FromPointer(value << 2);
+#else
+            // Kickstart sends a CPTR for ACTION_SET_DATE and a BSTR for comments.
             request.Buffer = action == DosPacketAction.SetDate ? APTR.FromPointer(value) : APTR.FromPointer(value << 2);
+#endif
             if (action == DosPacketAction.SetComment)
             {
                 if (value > 0x3FFFFFFF || !p.IsMapped(request.Buffer, 1)) { error = DOS.Error.BadNumber; return 0; }
