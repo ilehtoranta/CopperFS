@@ -552,7 +552,13 @@ public static partial class NativeAmigaFileSystem
                 APTR.ReadUInt32(bootstrap, BootstrapAbi.PseudoFastSizeOffset) != 0 ||
                 !DeviceNamed(deviceName, "trackdisk.device"))
 #endif
+#if COPPERSTART_COPPERBENCH
+                // The desktop disk has small commands and retains a full
+                // track separately. DOS can resize the metadata LRU later.
+                MoreCache(s, geometry.BlockBytes == 512 && geometry.TrackBlocks == 11 ? 8 : 16, out _);
+#else
                 MoreCache(s, 16, out _);
+#endif
 #if COPPERFS_FFS_HANDLER
             var workspace = APTR.FromPointer(global::Amiga.Exec.AllocMem(FfsIndexBytes, global::Amiga.Exec.MemoryFlags.Public));
             if (workspace.IsNotNull)
