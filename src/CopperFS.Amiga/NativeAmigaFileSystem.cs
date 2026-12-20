@@ -6680,7 +6680,19 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
         var cacheBytes=APTR.ReadUInt32(state,NativeFileSystemStateCodec.CacheBytesOffset);
         var separate=destination.Raw <= cache.Raw ? cache.Raw-destination.Raw >= blockBytes
             : destination.Raw-cache.Raw >= cacheBytes;
-        if (retain && (dosType == 0 || dosType == NativeSfs2Bridge.DosType || dosType is 0x444F5301 or 0x444F5303 or 0x444F5305) &&
+        var separateMetadata = dosType == 0 || dosType == NativeSfs2Bridge.DosType ||
+            dosType is 0x444F5301 or 0x444F5303 or 0x444F5305;
+#if !COPPERSTART_SFS_STANDALONE
+        // Embedded OFS reads use ReadBlock for both headers and file data.
+        // Leave the sequential payload in the track window. Admitting every
+        // data sector to the optional LRU would evict the file's block lists.
+        if (dosType is 0x444F5300 or 0x444F5302 or 0x444F5304 or 0x444F5306)
+        {
+            separateMetadata = true;
+            if (destination == NativeAmigaFileSystem.Data(state)) retain = false;
+        }
+#endif
+        if (retain && separateMetadata &&
             (id != 0 || destination == NativeAmigaFileSystem.Metadata(state)) && separate && CanTransferDirect(destination, blockBytes))
         {
             var first = APTR.ReadUInt32(state, NativeFileSystemStateCodec.CacheTrackOffset);
