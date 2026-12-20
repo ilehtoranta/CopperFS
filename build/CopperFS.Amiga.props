@@ -1,6 +1,9 @@
 <Project>
   <!-- OS-facing codecs and extension registration remain supplied by CopperStart. -->
   <Import Project="CopperFFS.Sources.props" />
+  <PropertyGroup Condition="'$(CopperStartFullFileSystemExtension)' == 'true' or '$(CopperFsOfsReadAhead)' == 'true'">
+    <DefineConstants>$(DefineConstants);COPPERFS_OFS_READAHEAD</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/CopperSFS.Core/CopperSFS.Core.csproj" />
     <Compile Include="$(MSBuildThisFileDirectory)../src/CopperFS.Amiga/*.cs" Link="CopperFS/Amiga/%(Filename)%(Extension)" />

@@ -661,7 +661,14 @@ public static class AmigaDiskFileSystemCore
                 image = APTR.FromPointer(window.Raw + (block - windowBlock) * geometry.BlockBytes);
             else
             {
+#if COPPERFS_OFS_READAHEAD && !COPPERSTART_SFS_STANDALONE
+                // Consume an existing OFS track image before the next device
+                // request. Logical overlays take precedence in ReadRetainedBlock.
+                var retained = (dosType & 1) == 0 || (AmigaFfsMountIndex.Enabled && indexed)
+                    ? p.ReadRetainedBlock(block) : APTR.Null;
+#else
                 var retained = AmigaFfsMountIndex.Enabled && indexed ? p.ReadRetainedBlock(block) : APTR.Null;
+#endif
                 if (retained.IsNotNull && !Overlaps(destination, length, retained, geometry.BlockBytes)) image = retained;
                 else if (!p.ReadBlock(block, data)) break;
             }
@@ -680,6 +687,11 @@ public static class AmigaDiskFileSystemCore
                 {
                     if (sequence == 0 || sequence > index ||
                         !OfsAppendSequence(ref p, header, index + 1 - sequence, table, block, metadata, data)) break;
+#if COPPERFS_OFS_READAHEAD && !COPPERSTART_SFS_STANDALONE
+                    // OfsAppendSequence may replace the borrowed track. It
+                    // restores the requested block into the data scratch.
+                    image = data;
+#endif
                     ofsSequenceBase = index + 1 - sequence;
                 }
                 dataOffset = 24;

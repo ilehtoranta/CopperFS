@@ -6402,7 +6402,11 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
             var first=APTR.ReadUInt32(state,NativeFileSystemStateCodec.CacheTrackOffset);
             var capacity=APTR.ReadUInt32(state,NativeFileSystemStateCodec.CacheBlocksOffset);
             var cache=APTR.ReadUInt32(state,NativeFileSystemStateCodec.CacheOffset);
-            if((type is 0x444F5301 or 0x444F5303 or 0x444F5305 || type == NativeSfs2Bridge.DosType) && cache!=0 &&
+            if((type is 0x444F5301 or 0x444F5303 or 0x444F5305 || type == NativeSfs2Bridge.DosType
+#if COPPERFS_OFS_READAHEAD && !COPPERSTART_SFS_STANDALONE
+                || type is 0x444F5300 or 0x444F5302 or 0x444F5304 or 0x444F5306
+#endif
+                ) && cache!=0 &&
                 first!=uint.MaxValue && block>=first && block-first<capacity)
                 return APTR.FromPointer(cache+(block-first)*BlockBytes);
             return APTR.Null;
@@ -6642,6 +6646,30 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
     public bool ReadSfs2PhysicalMetadata(uint block, APTR destination) => ReadBlock(block, destination);
 #endif
 
+#if COPPERFS_OFS_READAHEAD && !COPPERSTART_SFS_STANDALONE
+    // A floppy has already decoded this track. Retain the linked pointer
+    // table before sequential file data moves the head. This is only a hint:
+    // ordinary OFS reads still check the checksum, key, type and parent.
+    private void PrefetchOfsExtension(uint block, APTR header)
+    {
+        if (ReadUInt32(header) != 2 || ReadUInt32(header, 4) != block ||
+            ReadUInt32(header, 508) != 0xFFFFFFFD) return;
+        var next = ReadUInt32(header, 504);
+        if (next < 2 || next == block || next >= BlockCount) return;
+        var sectors = APTR.ReadUInt32(state, NativeFileSystemStateCodec.CacheBlocksOffset);
+        if ((sectors != 11 && sectors != 22) ||
+            APTR.ReadUInt32(state, NativeFileSystemStateCodec.StartByteLowOffset) != 0 ||
+            APTR.ReadUInt32(state, NativeFileSystemStateCodec.StartByteHighOffset) != 0 ||
+            block / sectors != next / sectors || FindCached(next).IsNotNull ||
+            !CanReadPhysicalCache(next, out _)) return;
+        var spare = APTR.FromPointer(APTR.ReadUInt32(state, NativeFileSystemStateCodec.ExtraCacheTailOffset));
+        if (spare.IsNull || ReadUInt32(spare, 4) != uint.MaxValue) return;
+        var target = APTR.FromPointer(spare.Raw + NativeAmigaFileSystem.ExtraCacheHeaderBytes);
+        if (CanTransferDirect(target, 512) && TransferBlock(false, next, target))
+            CacheBlock(next, 0, target, 512);
+    }
+#endif
+
     // Logical overlays and queued writes have already been resolved. Return a
     // borrowed physical image when possible; a copying caller consumes it
     // immediately, before any block access can expire the cache window.
@@ -6720,6 +6748,10 @@ public struct NativeFileSystemPlatform : IAmigaBlockRangeFileSystemPlatform,
                 return APTR.Null;
             }
             if (retain) CacheBlock(block, id, destination, blockBytes);
+#if COPPERFS_OFS_READAHEAD && !COPPERSTART_SFS_STANDALONE
+            if (id == 0 && blockBytes == 512 && dosType is 0x444F5300 or 0x444F5302 or 0x444F5304 or 0x444F5306)
+                PrefetchOfsExtension(block, destination);
+#endif
             return destination;
         }
         if (APTR.ReadUInt32(state, NativeFileSystemStateCodec.DosTypeOffset) == AmigaSmartFileSystemCore.DosType)
