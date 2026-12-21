@@ -467,7 +467,14 @@ public static partial class NativeAmigaFileSystem
         if (cacheBlocks > 65536 / geometry.BlockBytes) cacheBlocks = 65536 / geometry.BlockBytes;
         if (cacheBlocks == 0) cacheBlocks = 1;
         var cacheBytes = cacheBlocks * geometry.BlockBytes;
-        var cache = global::Amiga.Exec.AllocMem(cacheBytes, (global::Amiga.Exec.MemoryFlags)geometry.BufferMemoryType);
+        var cacheFlags = (global::Amiga.Exec.MemoryFlags)geometry.BufferMemoryType;
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION
+        // Keep mount-lifetime buffers opposite temporary command stacks.
+        // Restricted DMA masks retain their original low-address search.
+        if (geometry.Mask >= 0xFFFFFFFEu)
+            cacheFlags |= global::Amiga.Exec.MemoryFlags.Reverse;
+#endif
+        var cache = global::Amiga.Exec.AllocMem(cacheBytes, cacheFlags);
         if (cache != 0 && !BufferFitsMask(cache, cacheBytes, geometry.Mask))
         { global::Amiga.Exec.FreeMem(cache, cacheBytes); cache = 0; }
         if (cache == 0)
@@ -868,7 +875,10 @@ public static partial class NativeAmigaFileSystem
 #if COPPERFS_FFS_HANDLER
             var firstAdded = APTR.Null;
 #endif
-#if COPPERFS_FFS_HANDLER || COPPERSTART_SFS_STANDALONE && COPPERSTART_NATIVE_SFS2
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION
+            const global::Amiga.Exec.MemoryFlags flags = global::Amiga.Exec.MemoryFlags.Public |
+                global::Amiga.Exec.MemoryFlags.Clear | global::Amiga.Exec.MemoryFlags.Reverse;
+#elif COPPERFS_FFS_HANDLER || COPPERSTART_SFS_STANDALONE && COPPERSTART_NATIVE_SFS2
             // Empty slots are not hashed. A complete block is copied or read
             // before publication; clearing the payload here repeats that work.
             const global::Amiga.Exec.MemoryFlags flags = global::Amiga.Exec.MemoryFlags.Public;
