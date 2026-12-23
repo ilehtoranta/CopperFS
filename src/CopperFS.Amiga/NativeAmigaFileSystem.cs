@@ -4,6 +4,9 @@
 #if COPPERSTART_FULL_FILESYSTEM_EXTENSION && !COPPERSTART_PACKED_EXTENSION && !COPPERSTART_SFS_STANDALONE
 #define COPPERSTART_CLASSIC_REMOVABLE
 #endif
+#if !COPPERSTART_SFS_STANDALONE && !COPPERFS_FFS_HANDLER && !COPPERFS_AUTOTRIM && (COPPERSTART_FULL_FILESYSTEM_EXTENSION || COPPERFS_DD_FLOPPY_ONLY)
+#define COPPERFS_FLOPPY_PRESSURE
+#endif
 using Amiga;
 #if !COPPERSTART_SFS_STANDALONE
 using CopperStart.Exec;
@@ -100,6 +103,8 @@ public static partial class NativeAmigaFileSystem
     internal const int AutoTrimPendingOffset = AutoTrimRecordOffset + 32;
     internal const int AutoTrimCursorOffset = AutoTrimRecordOffset + 36;
     internal const int AutoTrimValidationOffset = AutoTrimRecordOffset + 40;
+#elif COPPERFS_FLOPPY_PRESSURE
+    public const uint StateBytes = MountStateBytes + 36;
 #else
     public const uint StateBytes = MountStateBytes;
 #endif
@@ -600,6 +605,11 @@ public static partial class NativeAmigaFileSystem
         // A volume left invalid by a crash is validated before first use.
         APTR.WriteUInt32(s, FfsNeedsValidation, 1);
 #endif
+#if COPPERFS_FLOPPY_PRESSURE
+        if ((type & 0xFFFFFF00) == 0x444F5300 && geometry.BlockBytes == 512 && cacheBlocks == 11 &&
+            geometry.Mask >= 0xFFFFFFFEu && geometry.BufferMemoryType == 1 && DeviceNamed(deviceName, "trackdisk.device"))
+            APTR.WriteUInt32(s, Spare, 1);
+#endif
 #if COPPERSTART_CLASSIC_REMOVABLE
         if (unit == 0 && (type & 0xFFFFFF00) == 0x444F5300 && DeviceNamed(deviceName, "trackdisk.device"))
             APTR.WriteUInt32(s, DosNativeMediaStateCodec.MediaSignalOffset, 1);
@@ -752,6 +762,15 @@ public static partial class NativeAmigaFileSystem
     public static void Destroy(APTR state)
     {
         if (state.IsNull) return;
+#if COPPERFS_FLOPPY_PRESSURE
+        var spare = APTR.ReadUInt32(state, Spare);
+        if (spare > 1)
+        {
+            APTR.WriteUInt32(state, Idle, 0);
+            global::Amiga.Exec.RemMemHandler(APTR.FromPointer(state.Raw + Handler));
+            if (APTR.ReadUInt32(state, IoBufferOffset) != spare) global::Amiga.Exec.FreeMem(spare, 512);
+        }
+#endif
         var recordPlatform = new NativeRecordLockPlatform();
         NativeRecordLockCore.Destroy(ref recordPlatform, state);
 #if !COPPERFS_DD_FLOPPY_ONLY
@@ -1089,8 +1108,77 @@ public static partial class NativeAmigaFileSystem
     internal static bool DeviceErrorRequester(APTR state) => false;
 #endif
 
+#if COPPERFS_FLOPPY_PRESSURE
+    // An Exec Interrupt occupies 22 bytes. Register only for a mounted
+    // trackdisk volume, after the filesystem task takes ownership.
+    private const int Handler = (int)MountStateBytes;
+    private const int Spare = Handler + 24, Idle = Handler + 28, SavedPages = Handler + 32;
+
+    private static unsafe void RegisterCache(APTR state)
+    {
+        if (APTR.ReadUInt32(state, Spare) != 1) return;
+        var spare = global::Amiga.Exec.AllocMem(512, global::Amiga.Exec.MemoryFlags.Public |
+            global::Amiga.Exec.MemoryFlags.Chip | global::Amiga.Exec.MemoryFlags.Reverse);
+        APTR.WriteUInt32(state, Spare, spare);
+        if (spare == 0) return;
+        APTR.WriteUInt32(state, Handler + ExecLayout.Interrupt.Data, state.Raw);
+        APTR.WriteUInt32(state, Handler + ExecLayout.Interrupt.Code,
+            unchecked((uint)(nuint)(delegate*<APTR, APTR, uint>)&ReleaseCache));
+        global::Amiga.Exec.AddMemHandler(APTR.FromPointer(state.Raw + Handler));
+    }
+
+    private static void SetWindow(APTR state, uint address, uint bytes)
+    {
+        APTR.WriteUInt32(state, CacheTrackOffset, uint.MaxValue);
+        APTR.WriteUInt32(state, CacheOffset, address);
+        APTR.WriteUInt32(state, IoBufferOffset, address);
+        APTR.WriteUInt32(state, CacheBytesOffset, bytes);
+        APTR.WriteUInt32(state, CacheBlocksOffset, bytes >> 9);
+    }
+
+    // Exec calls with the request in A0 and is_Data in A1 under Forbid.
+    // No disk access, allocation or waiting. OFS/FFS publishes only clean
+    // read copies here. A borrowed sector cannot survive a packet boundary.
+    private static uint ReleaseCache(APTR request, APTR state)
+    {
+        if (APTR.ReadUInt32(state, Idle) == 0 ||
+            (APTR.ReadUInt32(state, DosTypeOffset) & 0xFFFFFF00) != 0x444F5300) return 0;
+        var bytes = APTR.ReadUInt32(state, CacheBytesOffset);
+        var count = APTR.ReadUInt32(state, ExtraCacheCountOffset);
+        if (bytes <= 512 || count > 16) return 0;
+        var buffer = APTR.ReadUInt32(state, IoBufferOffset);
+        var required = APTR.ReadUInt32(request, ExecLayout.MemHandlerData.RequestFlags) & 6;
+        if (required != 0 && (global::Amiga.Exec.TypeOfMem(APTR.FromPointer(buffer)) & required) == 0) return 0;
+        APTR.WriteUInt32(state, SavedPages, count);
+        MoreCache(state, -(int)count, out _);
+        SetWindow(state, APTR.ReadUInt32(state, Spare), 512);
+        global::Amiga.Exec.FreeMem(buffer, bytes);
+        return (uint)MemoryHandlerResult.TryAgain;
+    }
+
+    private static void ResumeCache(APTR state)
+    {
+        APTR.WriteUInt32(state, Idle, 0);
+        if (APTR.ReadUInt32(state, CacheBytesOffset) != 512 ||
+            APTR.ReadUInt32(state, Spare) < 2 ||
+            APTR.ReadUInt32(state, IoBufferOffset) != APTR.ReadUInt32(state, Spare) ||
+            (APTR.ReadUInt32(state, DosTypeOffset) & 0xFFFFFF00) != 0x444F5300) return;
+        // Leave headroom for the caller. A failed refill keeps single-sector I/O.
+        if (global::Amiga.Exec.AvailMem(global::Amiga.Exec.MemoryFlags.Largest) < 65536) return;
+        var buffer = global::Amiga.Exec.AllocMem(5632, global::Amiga.Exec.MemoryFlags.Public |
+            global::Amiga.Exec.MemoryFlags.Reverse | global::Amiga.Exec.MemoryFlags.NoExpunge);
+        if (buffer == 0) return;
+        SetWindow(state, buffer, 5632);
+        if (APTR.ReadUInt32(state, ExtraCacheCountOffset) == 0)
+            MoreCache(state, (int)APTR.ReadUInt32(state, SavedPages), out _);
+    }
+#endif
+
     public static uint Run(APTR state)
     {
+#if COPPERFS_FLOPPY_PRESSURE
+        RegisterCache(state);
+#endif
         var task = global::Amiga.Exec.FindTask(CString.FromPointer(0));
         var port = DosProcessCodec.MessagePortAddress(task);
         APTR.WriteUInt32(state, NativeFileSystemStateCodec.PortOffset, port.Raw);
@@ -1185,13 +1273,25 @@ public static partial class NativeAmigaFileSystem
             var message = APTR.FromPointer(global::Amiga.Exec.GetMsg(port.Raw));
             if (message.IsNull)
             {
+#if COPPERFS_FLOPPY_PRESSURE
+                APTR.WriteUInt32(state, Idle, 1);
+#endif
                 if (watchesMedia) global::Amiga.Exec.Wait(portSignal);
                 else global::Amiga.Exec.WaitPort(port.Raw);
+#if COPPERFS_FLOPPY_PRESSURE
+                ResumeCache(state);
+#endif
                 message = APTR.FromPointer(global::Amiga.Exec.GetMsg(port.Raw));
             }
             if (watchesMedia) NativeRemovableMedia.Refresh(state);
 #else
+#if COPPERFS_FLOPPY_PRESSURE
+            APTR.WriteUInt32(state, Idle, 1);
+#endif
             global::Amiga.Exec.WaitPort(port.Raw);
+#if COPPERFS_FLOPPY_PRESSURE
+            ResumeCache(state);
+#endif
             var message = APTR.FromPointer(global::Amiga.Exec.GetMsg(port.Raw));
 #endif
             if (message.IsNull) continue;
