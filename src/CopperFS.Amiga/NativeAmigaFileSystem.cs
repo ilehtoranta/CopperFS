@@ -471,6 +471,16 @@ public static partial class NativeAmigaFileSystem
         var cacheBlocks = geometry.TrackBlocks;
         if (cacheBlocks > 65536 / geometry.BlockBytes) cacheBlocks = 65536 / geometry.BlockBytes;
         if (cacheBlocks == 0) cacheBlocks = 1;
+#if COPPERFS_FLOPPY_PRESSURE
+        var machine = APTR.FromPointer(BootstrapAbi.StatusAddress);
+        var compactFloppy = cacheBlocks == 11 && geometry.BlockBytes == 512 &&
+            APTR.ReadUInt32(machine, BootstrapAbi.ChipSizeOffset) == 0x80000 &&
+            APTR.ReadUInt32(machine, BootstrapAbi.BoardCountOffset) == 0 &&
+            DeviceNamed(deviceName, "trackdisk.device");
+        // The device already caches the decoded track. On the smallest
+        // systems retain one I/O sector, without a second track or spare.
+        if (compactFloppy) cacheBlocks = 1;
+#endif
         var cacheBytes = cacheBlocks * geometry.BlockBytes;
         var cacheFlags = (global::Amiga.Exec.MemoryFlags)geometry.BufferMemoryType;
 #if COPPERSTART_FULL_FILESYSTEM_EXTENSION
@@ -568,6 +578,13 @@ public static partial class NativeAmigaFileSystem
                 // The desktop disk has small commands and retains a full
                 // track separately. DOS can resize the metadata LRU later.
                 MoreCache(s, geometry.BlockBytes == 512 && geometry.TrackBlocks == 11 ? 8 : 16, out _);
+#elif COPPERFS_FLOPPY_PRESSURE
+                // AddBuffers can still enlarge the metadata LRU later.
+#if COPPERSTART_FULL_FILESYSTEM_EXTENSION
+                MoreCache(s, compactFloppy ? 3 : 16, out _);
+#else
+                MoreCache(s, compactFloppy ? 5 : 16, out _);
+#endif
 #else
                 MoreCache(s, 16, out _);
 #endif
@@ -606,7 +623,7 @@ public static partial class NativeAmigaFileSystem
         APTR.WriteUInt32(s, FfsNeedsValidation, 1);
 #endif
 #if COPPERFS_FLOPPY_PRESSURE
-        if ((type & 0xFFFFFF00) == 0x444F5300 && geometry.BlockBytes == 512 && cacheBlocks == 11 &&
+        if ((type & 0xFFFFFF00) == 0x444F5300 && geometry.BlockBytes == 512 && (cacheBlocks == 11 || compactFloppy) &&
             geometry.Mask >= 0xFFFFFFFEu && geometry.BufferMemoryType == 1 && DeviceNamed(deviceName, "trackdisk.device"))
             APTR.WriteUInt32(s, Spare, 1);
 #endif
@@ -1112,12 +1129,19 @@ public static partial class NativeAmigaFileSystem
     // An Exec Interrupt occupies 22 bytes. Register only for a mounted
     // trackdisk volume, after the filesystem task takes ownership.
     private const int Handler = (int)MountStateBytes;
+    private const uint SectorOnly = 0x80000000;
     private const int Spare = Handler + 24, Idle = Handler + 28, SavedPages = Handler + 32;
 
     private static unsafe void RegisterCache(APTR state)
     {
         if (APTR.ReadUInt32(state, Spare) != 1) return;
-        var spare = global::Amiga.Exec.AllocMem(512, global::Amiga.Exec.MemoryFlags.Public |
+        uint spare;
+        if (APTR.ReadUInt32(state, CacheBytesOffset) == 512)
+        {
+            spare = APTR.ReadUInt32(state, IoBufferOffset);
+            APTR.WriteUInt32(state, SavedPages, SectorOnly);
+        }
+        else spare = global::Amiga.Exec.AllocMem(512, global::Amiga.Exec.MemoryFlags.Public |
             global::Amiga.Exec.MemoryFlags.Chip | global::Amiga.Exec.MemoryFlags.Reverse);
         APTR.WriteUInt32(state, Spare, spare);
         if (spare == 0) return;
@@ -1145,26 +1169,40 @@ public static partial class NativeAmigaFileSystem
             (APTR.ReadUInt32(state, DosTypeOffset) & 0xFFFFFF00) != 0x444F5300) return 0;
         var bytes = APTR.ReadUInt32(state, CacheBytesOffset);
         var count = APTR.ReadUInt32(state, ExtraCacheCountOffset);
-        if (bytes <= 512 || count > 16) return 0;
+        if (count > 16 || (bytes <= 512 && count == 0)) return 0;
         var buffer = APTR.ReadUInt32(state, IoBufferOffset);
         var required = APTR.ReadUInt32(request, ExecLayout.MemHandlerData.RequestFlags) & 6;
         if (required != 0 && (global::Amiga.Exec.TypeOfMem(APTR.FromPointer(buffer)) & required) == 0) return 0;
-        APTR.WriteUInt32(state, SavedPages, count);
+        APTR.WriteUInt32(state, SavedPages, count | (APTR.ReadUInt32(state, SavedPages) & SectorOnly));
         MoreCache(state, -(int)count, out _);
-        SetWindow(state, APTR.ReadUInt32(state, Spare), 512);
-        global::Amiga.Exec.FreeMem(buffer, bytes);
+        // A compact mount already uses the minimum window. Its metadata
+        // pages are reclaimable, but its only sector must stay live.
+        if (bytes > 512)
+        {
+            SetWindow(state, APTR.ReadUInt32(state, Spare), 512);
+            global::Amiga.Exec.FreeMem(buffer, bytes);
+        }
         return (uint)MemoryHandlerResult.TryAgain;
     }
 
     private static void ResumeCache(APTR state)
     {
         APTR.WriteUInt32(state, Idle, 0);
-        if (APTR.ReadUInt32(state, CacheBytesOffset) != 512 ||
+        if (APTR.ReadUInt32(state, SavedPages) == SectorOnly ||
+            APTR.ReadUInt32(state, CacheBytesOffset) != 512 ||
             APTR.ReadUInt32(state, Spare) < 2 ||
             APTR.ReadUInt32(state, IoBufferOffset) != APTR.ReadUInt32(state, Spare) ||
             (APTR.ReadUInt32(state, DosTypeOffset) & 0xFFFFFF00) != 0x444F5300) return;
         // Leave headroom for the caller. A failed refill keeps single-sector I/O.
         if (global::Amiga.Exec.AvailMem(global::Amiga.Exec.MemoryFlags.Largest) < 65536) return;
+        if ((APTR.ReadUInt32(state, SavedPages) & SectorOnly) != 0)
+        {
+            var pages = APTR.ReadUInt32(state, SavedPages) & ~SectorOnly;
+            if (pages != 0 && APTR.ReadUInt32(state, ExtraCacheCountOffset) == 0)
+                MoreCache(state, (int)pages, out _);
+            APTR.WriteUInt32(state, SavedPages, SectorOnly);
+            return;
+        }
         var buffer = global::Amiga.Exec.AllocMem(5632, global::Amiga.Exec.MemoryFlags.Public |
             global::Amiga.Exec.MemoryFlags.Reverse | global::Amiga.Exec.MemoryFlags.NoExpunge);
         if (buffer == 0) return;
